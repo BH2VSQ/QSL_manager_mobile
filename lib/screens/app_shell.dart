@@ -151,7 +151,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           title: const Text('QSL // 移动控制台'),
           actions: [
             InkWell(
-              onTap: widget.controller.checkHealth,
+              onTap: () => widget.controller.checkHealth(retry: true),
               borderRadius: BorderRadius.circular(20),
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 12),

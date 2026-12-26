@@ -20,7 +20,7 @@ class CardDetailScreen extends StatefulWidget {
 
 class _CardDetailScreenState extends State<CardDetailScreen> {
   QslCard? card;
-  bool loading = true;
+  bool loading = false;
   bool reprinting = false;
   String? error;
 
@@ -32,7 +32,7 @@ class _CardDetailScreenState extends State<CardDetailScreen> {
 
   Future<void> _load() async {
     setState(() {
-      loading = true;
+      loading = widget.controller.online;
       error = null;
     });
     try {
@@ -87,14 +87,14 @@ class _CardDetailScreenState extends State<CardDetailScreen> {
 
     setState(() => reprinting = true);
     try {
-      await widget.controller.api.addPrintQueue(
+      final result = await widget.controller.api.addPrintQueue(
         qslId: current.qslId,
         direction: current.direction,
         logIds: current.logIds,
         qslMessage: qslMessage,
       );
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已加入服务器打印队列')));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(result['message']?.toString() ?? '标签任务已加入队列')));
       }
     } catch (e) {
       if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('补打失败：$e')));

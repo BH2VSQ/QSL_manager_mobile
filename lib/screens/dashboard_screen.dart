@@ -3,7 +3,6 @@ import 'package:flutter/material.dart';
 import '../core/app_controller.dart';
 import '../core/app_theme.dart';
 import '../models/models.dart';
-import '../services/qsl_api.dart';
 import '../widgets/console_widgets.dart';
 
 class DashboardScreen extends StatefulWidget {
@@ -18,25 +17,59 @@ class DashboardScreen extends StatefulWidget {
 class _DashboardScreenState extends State<DashboardScreen> {
   DashboardStats? stats;
   List<Map<String, dynamic>> activity = const [];
-  bool loading = true;
+  bool loading = false;
+  bool _loadingData = false;
+  bool _refreshAfterCurrentLoad = false;
+  bool _explicitRefreshInProgress = false;
   String? error;
+  int _observedCacheRevision = 0;
 
   @override
   void initState() {
     super.initState();
+    _observedCacheRevision = widget.controller.cacheRevision;
+    widget.controller.addListener(_onControllerChanged);
     _load();
   }
 
-  Future<void> _load() async {
+  void _onControllerChanged() {
+    final revision = widget.controller.cacheRevision;
+    if (!mounted || revision == _observedCacheRevision) return;
+    _observedCacheRevision = revision;
+    if (_loadingData) {
+      if (!_explicitRefreshInProgress) _refreshAfterCurrentLoad = true;
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _load();
+    });
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_onControllerChanged);
+    super.dispose();
+  }
+
+  Future<void> _load({bool retryConnection = false}) async {
+    if (_loadingData) return;
+    _loadingData = true;
+    _explicitRefreshInProgress = retryConnection;
     setState(() {
-      loading = true;
+      // Preserve already-loaded local/server content while pull-to-refresh runs.
+      loading = stats == null && activity.isEmpty && widget.controller.online;
       error = null;
     });
     try {
-      final healthy = await widget.controller.checkHealth();
-      if (!healthy) {
-        throw QslApiException(widget.controller.lastError ?? '服务器连接失败');
+      if (retryConnection) {
+        await widget.controller.checkHealth(
+          retry: true,
+          forceSync: true,
+          syncBudget: const Duration(seconds: 12),
+        );
       }
+      // Page entry never probes the server. Use the selected online/offline
+      // data path; only pull-to-refresh explicitly retries connectivity.
       final loadedStats = await widget.controller.api.dashboard();
       final loadedActivity = await widget.controller.api.recentActivity(limit: 8);
       if (mounted) {
@@ -47,8 +80,17 @@ class _DashboardScreenState extends State<DashboardScreen> {
       if (mounted) {
         error = e.toString();
       }
+    } finally {
+      _loadingData = false;
+      _explicitRefreshInProgress = false;
+      if (mounted) setState(() => loading = false);
     }
-    if (mounted) setState(() => loading = false);
+    if (_refreshAfterCurrentLoad && mounted) {
+      _refreshAfterCurrentLoad = false;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _load();
+      });
+    }
   }
 
   String _statusText(String status, String direction) {
@@ -73,7 +115,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
   @override
   Widget build(BuildContext context) {
     return RefreshIndicator(
-      onRefresh: _load,
+      onRefresh: () => _load(retryConnection: true),
       child: ListView(
         padding: const EdgeInsets.fromLTRB(14, 10, 14, 18),
         children: [

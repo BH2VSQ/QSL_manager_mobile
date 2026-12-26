@@ -13,6 +13,7 @@ Future<void> main() async {
   unawaited(GithubUpdateService.clearUpdateCache());
   final controller = await AppController.create();
   runApp(QslManagerApp(controller: controller));
+  unawaited(controller.startupHeartbeat());
 }
 
 class QslManagerApp extends StatelessWidget {

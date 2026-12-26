@@ -18,7 +18,7 @@ class LogDetailScreen extends StatefulWidget {
 
 class _LogDetailScreenState extends State<LogDetailScreen> {
   QsoLog? log;
-  bool loading = true;
+  bool loading = false;
   bool saving = false;
   String? error;
   late final TextEditingController station;
@@ -64,7 +64,7 @@ class _LogDetailScreenState extends State<LogDetailScreen> {
 
   Future<void> _load() async {
     setState(() {
-      loading = true;
+      loading = widget.controller.online;
       error = null;
     });
     try {

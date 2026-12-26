@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -5,6 +6,7 @@ import 'package:http/http.dart' as http;
 
 import '../models/models.dart';
 import '../models/address_entry.dart';
+import 'local_database.dart';
 
 String normalizeApiBaseUrl(String input) {
   var value = input.trim();
@@ -18,16 +20,12 @@ String normalizeApiBaseUrl(String input) {
     throw const FormatException('服务器地址格式无效，例如 192.168.1.20:7055');
   }
 
-  // The current server exposes the web UI on 7054 and the REST API on 7055.
-  // Accepting the web port here is convenient for mobile users and avoids a
-  // misleading 404 when they paste the browser address.
   var uri = parsed;
   if (uri.port == 7054 && (uri.path.isEmpty || uri.path == '/' || uri.path == '/api')) {
     uri = uri.replace(port: 7055);
   }
 
   var path = uri.path.replaceFirst(RegExp(r'/+$'), '');
-  // Accept both the API root and a common health URL pasted from a browser.
   if (path.endsWith('/api/health')) {
     path = path.substring(0, path.length - '/health'.length);
   } else if (path == '/health') {
@@ -52,25 +50,40 @@ class QslApiException implements Exception {
 }
 
 class QslApi {
-  QslApi({required String baseUrl}) : _baseUrl = normalizeApiBaseUrl(baseUrl);
+  QslApi({required String baseUrl, required this.localDb}) : _baseUrl = normalizeApiBaseUrl(baseUrl);
 
   String _baseUrl;
+  final LocalDatabase localDb;
+  final http.Client _client = http.Client();
+  bool _syncing = false;
+  bool offlineMode = true;
+  String? lastSyncError;
+
+  /// Called when an ordinary API request loses transport connectivity.
+  /// Heartbeat probes are handled by AppController and do not use this hook.
+  void Function(Object error)? onTransportFailure;
 
   String get baseUrl => _baseUrl;
-
-  Uri get healthUrl => _uri('/health');
-
-  final http.Client _client = http.Client();
+  Uri get healthUrl => _uri('/heartbeat');
 
   void setBaseUrl(String value) {
     _baseUrl = normalizeApiBaseUrl(value);
   }
 
+  bool _canUseOffline(Object error) {
+    if (error is QslApiException && error.statusCode != null && error.statusCode! < 500) return false;
+    return true;
+  }
+
+  bool _shouldProbeAfterSyncFailure(Object error) {
+    if (error is TimeoutException || error is http.ClientException) return true;
+    if (error is QslApiException) {
+      return error.statusCode == 502 || error.statusCode == 503 || error.statusCode == 504;
+    }
+    return false;
+  }
+
   Uri _uri(String path, [Map<String, dynamic>? query]) {
-    // Never concatenate a route onto a raw URI string. In Dart, a URI
-    // containing '#...' treats that portion as a fragment, which can turn
-    // '/health' into '/api?#/health' instead of '/api/health'. Build the
-    // request from the parsed API root and append only to the URI path.
     final root = Uri.parse(_baseUrl).replace(query: '', fragment: '');
     final cleanPath = path.replaceFirst(RegExp(r'^/+'), '');
     final rootPath = root.path.replaceFirst(RegExp(r'/+$'), '');
@@ -101,30 +114,47 @@ class QslApi {
     Map<String, dynamic>? body,
     Uint8List? fileBytes,
     String? fileName,
+    Duration timeout = const Duration(seconds: 8),
+    bool allowOfflineProbe = false,
+    bool reportTransportFailure = true,
   }) async {
+    if (offlineMode && !allowOfflineProbe) {
+      throw const QslApiException('当前处于离线模式');
+    }
     final uri = _uri(path, query);
     late http.Response response;
 
-    if (fileBytes != null) {
-      final request = http.MultipartRequest('POST', uri);
-      request.files.add(http.MultipartFile.fromBytes('file', fileBytes, filename: fileName ?? 'import.adi'));
-      final streamed = await request.send();
-      response = await http.Response.fromStream(streamed);
-    } else {
-      final headers = <String, String>{'Accept': 'application/json'};
-      if (body != null) headers['Content-Type'] = 'application/json';
-      switch (method) {
-        case 'GET':
-          response = await _client.get(uri, headers: headers);
-        case 'POST':
-          response = await _client.post(uri, headers: headers, body: body == null ? null : jsonEncode(body));
-        case 'PUT':
-          response = await _client.put(uri, headers: headers, body: body == null ? null : jsonEncode(body));
-        case 'DELETE':
-          response = await _client.delete(uri, headers: headers, body: body == null ? null : jsonEncode(body));
-        default:
-          throw UnsupportedError('HTTP method: $method');
+    try {
+      if (fileBytes != null) {
+        final request = http.MultipartRequest('POST', uri);
+        request.files.add(http.MultipartFile.fromBytes('file', fileBytes, filename: fileName ?? 'import.adi'));
+        final streamed = await request.send().timeout(timeout);
+        response = await http.Response.fromStream(streamed).timeout(timeout);
+      } else {
+        final headers = <String, String>{'Accept': 'application/json'};
+        if (body != null) headers['Content-Type'] = 'application/json';
+        switch (method) {
+          case 'GET':
+            response = await _client.get(uri, headers: headers).timeout(timeout);
+          case 'POST':
+            response = await _client.post(uri, headers: headers, body: body == null ? null : jsonEncode(body)).timeout(timeout);
+          case 'PUT':
+            response = await _client.put(uri, headers: headers, body: body == null ? null : jsonEncode(body)).timeout(timeout);
+          case 'DELETE':
+            response = await _client.delete(uri, headers: headers, body: body == null ? null : jsonEncode(body)).timeout(timeout);
+          default:
+            throw UnsupportedError('HTTP method: $method');
+        }
       }
+    } catch (error) {
+      // A transport failure means the current online mode is stale. Switch to
+      // the SQLite path immediately instead of waiting for app restart.
+      if (!allowOfflineProbe && reportTransportFailure &&
+          (error is TimeoutException || error is http.ClientException)) {
+        offlineMode = true;
+        onTransportFailure?.call(error);
+      }
+      rethrow;
     }
 
     dynamic decoded;
@@ -137,16 +167,19 @@ class QslApi {
     }
 
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      if (decoded is Map<String, dynamic>) {
-        throw QslApiException(
-          '${(decoded['error'] ?? decoded['message'] ?? '请求失败')}\n${uri.toString()}',
-          statusCode: response.statusCode,
-        );
+      final message = decoded is Map<String, dynamic>
+          ? '${(decoded['error'] ?? decoded['message'] ?? '请求失败')}\n${uri.toString()}'
+          : '请求失败：HTTP ${response.statusCode}\n${uri.toString()}';
+      final exception = QslApiException(message, statusCode: response.statusCode);
+      if (!allowOfflineProbe && reportTransportFailure &&
+          (response.statusCode == 502 || response.statusCode == 503 || response.statusCode == 504)) {
+        offlineMode = true;
+        onTransportFailure?.call(exception);
       }
-      throw QslApiException('请求失败：HTTP ${response.statusCode}\n${uri.toString()}', statusCode: response.statusCode);
+      throw exception;
     }
     if (decoded is Map<String, dynamic> && decoded['success'] == false) {
-      throw QslApiException((decoded['error'] ?? decoded['message'] ?? '操作失败').toString());
+      throw QslApiException((decoded['error'] ?? decoded['message'] ?? '操作失败').toString(), statusCode: response.statusCode);
     }
     return decoded;
   }
@@ -162,20 +195,231 @@ class QslApi {
     return map.containsKey('data') ? map['data'] : value;
   }
 
-  Future<Map<String, dynamic>> health() async => _map(await _request('GET', '/health'));
+  bool _isHealthyResponse(Map<String, dynamic> response) {
+    final status = response['status']?.toString().toLowerCase();
+    return status == 'ok' || response['success'] == true || response['healthy'] == true;
+  }
+
+  /// Prefer the current heartbeat endpoint. Fall back to the historical
+  /// /api/health endpoint when the server has not yet been upgraded. A 200
+  /// response containing an SPA HTML page is not accepted as a healthy API.
+  Future<Map<String, dynamic>> health() async {
+    try {
+      final value = await _request(
+        'GET',
+        '/heartbeat',
+        timeout: const Duration(milliseconds: 1000),
+        allowOfflineProbe: true,
+      );
+      final response = _map(value);
+      if (_isHealthyResponse(response)) return response;
+    } on QslApiException catch (error) {
+      if (error.statusCode != 404) rethrow;
+    }
+
+    final legacyValue = await _request(
+      'GET',
+      '/health',
+      timeout: const Duration(milliseconds: 1000),
+      allowOfflineProbe: true,
+    );
+    final legacyResponse = _map(legacyValue);
+    if (_isHealthyResponse(legacyResponse)) return legacyResponse;
+
+    throw const FormatException(
+      '服务器心跳接口返回了无法识别的响应；请确认服务端 API 已正确部署。',
+    );
+  }
+
+  /// Download the canonical full server snapshot using the shared .pack format.
+  Future<Uint8List> exportServerPack() async {
+    final uri = _uri('/backup/export');
+    final response = await _client.get(uri, headers: const {
+      'Accept': 'application/vnd.qsl-manager.pack+json, application/json',
+    }).timeout(const Duration(seconds: 90));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      var detail = 'HTTP ${response.statusCode}';
+      try {
+        final decoded = jsonDecode(response.body);
+        if (decoded is Map) detail = (decoded['error'] ?? decoded['message'] ?? detail).toString();
+      } catch (_) {
+        if (response.body.isNotEmpty) detail = response.body;
+      }
+      throw QslApiException('导出服务端备份失败：$detail', statusCode: response.statusCode);
+    }
+    if (response.bodyBytes.isEmpty) throw const FormatException('服务端返回了空的 .pack 备份文件');
+    return Uint8List.fromList(response.bodyBytes);
+  }
+
+  /// Push pending phone edits and print jobs, then merge server changes.
+  /// Server acknowledgements and stable client IDs make retrying this method safe.
+  Future<bool> syncNow({Duration? maxDuration}) async {
+    if (_syncing) return false;
+    _syncing = true;
+    lastSyncError = null;
+    try {
+      final deviceId = await localDb.getMeta('device_id') ?? LocalDatabase.newId();
+      await localDb.setMeta('device_id', deviceId);
+      var bootstrapRequired = await localDb.requiresFullBootstrap;
+      var completed = false;
+      final syncClock = Stopwatch()..start();
+
+      Duration nextRequestTimeout() {
+        // Keep first full snapshots generous, but don't let a manual refresh
+        // hold the UI indefinitely. Incremental requests fail faster.
+        final normalLimit = bootstrapRequired
+            ? const Duration(seconds: 90)
+            : const Duration(seconds: 8);
+        if (maxDuration == null) return normalLimit;
+        final remaining = maxDuration - syncClock.elapsed;
+        if (remaining <= Duration.zero) {
+          throw TimeoutException('同步超过本次刷新允许的时间，未完成的修改会保留并在下次重试');
+        }
+        return remaining < normalLimit ? remaining : normalLimit;
+      }
+
+      // The server returns at most 500 changes per database and each request
+      // uploads at most 20 local mutations/print jobs. Drain all pages instead
+      // of silently leaving an incomplete cache or a permanently queued tail.
+      for (var page = 0; page < 100; page++) {
+        final beforeCursors = await localDb.syncCursors();
+        final response = _map(await _request('POST', '/sync', body: {
+          'device_id': deviceId,
+          'bootstrap': bootstrapRequired,
+          'cursors': beforeCursors,
+          'changes': await localDb.pendingChanges(limit: 20),
+          'print_jobs': await localDb.pendingPrintJobs(limit: 20),
+        }, timeout: nextRequestTimeout(), reportTransportFailure: false));
+
+        final snapshot = response['snapshot'];
+        if (bootstrapRequired && snapshot is! Map) {
+          throw const FormatException('服务器没有返回完整数据库快照；本地缓存仍未完成初始化');
+        }
+        if (snapshot is Map) {
+          await localDb.applySnapshot(Map<String, dynamic>.from(snapshot));
+          bootstrapRequired = false;
+        }
+
+        await localDb.acknowledgeChanges((response['acknowledged'] as List? ?? const []).toList());
+        await localDb.acknowledgePrintJobs((response['print_jobs_acknowledged'] as List? ?? const []).toList());
+        final changes = response['changes'];
+        if (changes is List) await localDb.applyServerChanges(changes);
+
+        final cursors = _map(response['cursors']);
+        await localDb.setMeta('cursor_main', (cursors['main'] ?? beforeCursors['main'] ?? 0).toString());
+        await localDb.setMeta('cursor_address', (cursors['address'] ?? beforeCursors['address'] ?? 0).toString());
+
+        final errors = response['errors'];
+        if (errors is List && errors.isNotEmpty) {
+          lastSyncError = errors.map((value) => value.toString()).join('; ');
+          return false;
+        }
+
+        final hasMore = _map(response['has_more']);
+        final hasMoreMain = hasMore['main'] == true;
+        final hasMoreAddress = hasMore['address'] == true;
+        final pendingCount = await localDb.pendingChangeCount();
+        final printCount = await localDb.pendingPrintJobCount();
+        final afterCursors = await localDb.syncCursors();
+        final cursorAdvanced = afterCursors['main'] != beforeCursors['main'] ||
+            afterCursors['address'] != beforeCursors['address'];
+
+        if (!hasMoreMain && !hasMoreAddress && pendingCount == 0 && printCount == 0) {
+          completed = true;
+          break;
+        }
+        if (!cursorAdvanced && pendingCount == 0 && printCount == 0) {
+          throw const FormatException('增量同步未推进游标，已停止重复请求以避免循环');
+        }
+      }
+
+      if (!completed) {
+        throw const FormatException('同步分页超过安全上限，部分数据尚未完成同步');
+      }
+      if (await localDb.requiresFullBootstrap) {
+        throw const FormatException('完整快照未通过本地持久化验证');
+      }
+      return true;
+    } catch (error) {
+      lastSyncError = error.toString();
+      // A sync request can time out because a snapshot is large or the server
+      // is busy. Confirm the lightweight heartbeat before switching modes.
+      if (_shouldProbeAfterSyncFailure(error)) {
+        try {
+          await health().timeout(const Duration(milliseconds: 1200));
+        } catch (_) {
+          offlineMode = true;
+          onTransportFailure?.call(error);
+        }
+      }
+      return false;
+    } finally {
+      _syncing = false;
+    }
+  }
 
   Future<DashboardStats> dashboard() async {
-    final data = _map(_data(await _request('GET', '/stats/dashboard')));
-    return DashboardStats.fromJson(data);
+    try {
+      final data = _map(_data(await _request(
+        'GET',
+        '/stats/dashboard',
+        timeout: const Duration(seconds: 4),
+      )));
+      return DashboardStats.fromJson(data);
+    } catch (error) {
+      if (!_canUseOffline(error)) rethrow;
+      final logs = await localDb.listRecords('logs');
+      final cards = await localDb.listRecords('qsl_cards');
+      return DashboardStats(
+        totalLogs: logs.length,
+        sentCards: cards.where((card) => card['direction'] == 'TC').length,
+        receivedCards: cards.where((card) => card['direction'] == 'RC').length,
+        pendingOut: cards.where((card) => card['direction'] == 'TC' && card['status'] == 'pending').length,
+        pendingIn: cards.where((card) => card['direction'] == 'RC' && card['status'] == 'pending').length,
+        outStock: cards.where((card) => card['direction'] == 'TC' && card['status'] == 'out_stock').length,
+        inStock: cards.where((card) => card['direction'] == 'RC' && card['status'] == 'in_stock').length,
+      );
+    }
   }
 
   Future<List<Map<String, dynamic>>> recentActivity({int limit = 10}) async {
-    final raw = _data(await _request('GET', '/stats/recent-activity', query: {'limit': limit}));
-    if (raw is List) return raw.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
-    final map = _map(raw);
-    final list = map['activities'] ?? map['items'] ?? [];
-    if (list is! List) return const [];
-    return list.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+    try {
+      final raw = _data(await _request(
+        'GET',
+        '/stats/recent-activity',
+        query: {'limit': limit},
+        timeout: const Duration(seconds: 4),
+      ));
+      if (raw is List) return raw.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+      final map = _map(raw);
+      final list = map['activities'] ?? map['items'] ?? [];
+      if (list is! List) return const [];
+      return list.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+    } catch (error) {
+      if (!_canUseOffline(error)) rethrow;
+      final cards = await localDb.listRecords('qsl_cards');
+      final links = await localDb.listRecords('qsl_log_link');
+      final logs = await localDb.listRecords('logs');
+      final logById = {for (final log in logs) (log['id'] ?? '').toString(): log};
+      final activity = cards.map((card) {
+        final qslId = card['qsl_id']?.toString() ?? '';
+        final linkedIds = links.where((link) => link['qsl_id']?.toString() == qslId)
+            .map((link) => (link['log_id'] ?? '').toString()).toList();
+        if (linkedIds.isEmpty && card['log_ids'] is List) {
+          linkedIds.addAll((card['log_ids'] as List).map((id) => id.toString()));
+        }
+        final firstLog = linkedIds.isEmpty ? <String, dynamic>{} : (logById[linkedIds.first] ?? <String, dynamic>{});
+        return <String, dynamic>{
+          ...card,
+          'station_callsign': firstLog['station_callsign'] ?? '',
+          'my_callsign': firstLog['my_callsign'] ?? '',
+          'qso_date': firstLog['qso_date'] ?? '',
+          'mode': firstLog['mode'] ?? '',
+        };
+      }).toList()
+        ..sort((a, b) => (b['updated_at'] ?? b['created_at'] ?? '').toString().compareTo((a['updated_at'] ?? a['created_at'] ?? '').toString()));
+      return activity.take(limit).toList(growable: false);
+    }
   }
 
   Future<({List<QsoLog> logs, int total, int pages})> logs({
@@ -187,69 +431,221 @@ class QslApi {
     String band = '',
     String qslId = '',
   }) async {
-    final raw = _map(await _request('GET', '/logs', query: {
-      'page': page,
-      'limit': limit,
-      'my_callsign': myCallsign,
-      'station_callsign': stationCallsign,
-      'mode': mode,
-      'band': band,
-      'qsl_id': qslId,
-    }));
-    final data = _map(_data(raw));
-    final list = data['logs'] is List ? data['logs'] as List : const [];
-    final pagination = _map(raw['pagination']);
-    return (
-      logs: list.whereType<Map>().map((e) => QsoLog.fromJson(Map<String, dynamic>.from(e))).toList(),
-      total: (pagination['total'] ?? data['total'] ?? list.length) is num
-          ? ((pagination['total'] ?? data['total'] ?? list.length) as num).toInt()
-          : 0,
-      pages: (pagination['pages'] ?? 1) is num ? ((pagination['pages'] ?? 1) as num).toInt() : 1,
-    );
+    try {
+      final raw = _map(await _request('GET', '/logs', query: {
+        'page': page,
+        'limit': limit,
+        'my_callsign': myCallsign,
+        'station_callsign': stationCallsign,
+        'mode': mode,
+        'band': band,
+        'qsl_id': qslId,
+      }));
+      final data = _map(_data(raw));
+      final list = data['logs'] is List ? data['logs'] as List : const [];
+      for (final item in list.whereType<Map>()) {
+        final record = Map<String, dynamic>.from(item);
+        await localDb.putRecord('logs', (record['id'] ?? '').toString(), record);
+      }
+      final pagination = _map(raw['pagination']);
+      return (
+        logs: list.whereType<Map>().map((e) => QsoLog.fromJson(Map<String, dynamic>.from(e))).toList(),
+        total: (pagination['total'] ?? data['total'] ?? list.length) is num
+            ? ((pagination['total'] ?? data['total'] ?? list.length) as num).toInt()
+            : 0,
+        pages: (pagination['pages'] ?? 1) is num ? ((pagination['pages'] ?? 1) as num).toInt() : 1,
+      );
+    } catch (error) {
+      if (!_canUseOffline(error)) rethrow;
+      final all = await localDb.listRecords('logs');
+      var filtered = all.where((log) {
+        if (myCallsign.isNotEmpty && !(log['my_callsign']?.toString().toUpperCase().contains(myCallsign.toUpperCase()) ?? false)) return false;
+        if (stationCallsign.isNotEmpty && !(log['station_callsign']?.toString().toUpperCase().contains(stationCallsign.toUpperCase()) ?? false)) return false;
+        if (mode.isNotEmpty && mode != '全部模式' && log['mode']?.toString() != mode) return false;
+        if (band.isNotEmpty && log['band']?.toString() != band) return false;
+        return true;
+      }).toList();
+      filtered.sort((a, b) {
+        final left = int.tryParse((a['sort_id'] ?? a['id'] ?? 0).toString()) ?? 0;
+        final right = int.tryParse((b['sort_id'] ?? b['id'] ?? 0).toString()) ?? 0;
+        return right.compareTo(left);
+      });
+      if (qslId.isNotEmpty) {
+        final links = await localDb.listRecords('qsl_log_link');
+        final allowedIds = links.where((link) => link['qsl_id']?.toString().toUpperCase().startsWith(qslId.toUpperCase()) ?? false)
+            .map((link) => (link['log_id'] ?? '').toString()).toSet();
+        filtered = filtered.where((log) => allowedIds.contains((log['id'] ?? '').toString())).toList();
+      }
+      final total = filtered.length;
+      final start = ((page - 1) * limit).clamp(0, total).toInt();
+      final end = (start + limit).clamp(start, total).toInt();
+      return (
+        logs: filtered.sublist(start, end).map(QsoLog.fromJson).toList(growable: false),
+        total: total,
+        pages: total == 0 ? 1 : (total / limit).ceil(),
+      );
+    }
   }
 
   Future<QsoLog> getLog(int id) async {
-    final data = _map(_data(await _request('GET', '/logs/$id')));
-    return QsoLog.fromJson(data);
+    try {
+      final data = _map(_data(await _request('GET', '/logs/$id')));
+      await localDb.putRecord('logs', id.toString(), data);
+      final cards = data['qsl_cards'];
+      if (cards is List) {
+        for (final item in cards.whereType<Map>()) {
+          final card = Map<String, dynamic>.from(item);
+          await localDb.putRecord('qsl_cards', (card['qsl_id'] ?? '').toString(), card);
+        }
+      }
+      return QsoLog.fromJson(data);
+    } catch (error) {
+      if (!_canUseOffline(error)) rethrow;
+      final data = await localDb.getRecord('logs', id.toString());
+      if (data == null) throw QslApiException('本地没有这条 QSO 记录，请连接服务端完成首次同步');
+      final links = await localDb.listRecords('qsl_log_link');
+      final cardRecords = await localDb.listRecords('qsl_cards');
+      final cardIds = links.where((link) => (link['log_id'] ?? '').toString() == id.toString()).map((link) => link['qsl_id']?.toString()).whereType<String>().toSet();
+      data['qsl_cards'] = cardRecords.where((card) => cardIds.contains(card['qsl_id']?.toString())).toList();
+      return QsoLog.fromJson(data);
+    }
   }
 
   Future<void> updateLog(int id, Map<String, dynamic> payload) async {
-    await _request('PUT', '/logs/$id', body: payload);
+    final old = await localDb.getRecord('logs', id.toString()) ?? <String, dynamic>{'id': id};
+    final updatedAt = DateTime.now().toUtc().toIso8601String();
+    final merged = <String, dynamic>{...old, ...payload, 'id': id, 'updated_at': updatedAt};
+    final syncPayload = <String, dynamic>{...payload, 'id': id, 'updated_at': updatedAt};
+    final basePayload = <String, dynamic>{for (final key in syncPayload.keys) if (old.containsKey(key)) key: old[key]};
+    try {
+      await _request('PUT', '/logs/$id', body: payload);
+      try {
+        final authoritative = _map(_data(await _request('GET', '/logs/$id')));
+        await localDb.putRecord('logs', id.toString(), authoritative);
+      } catch (_) {
+        final fallback = <String, dynamic>{...merged};
+        if (old['updated_at'] != null) {
+          fallback['updated_at'] = old['updated_at'];
+        } else {
+          fallback.remove('updated_at');
+        }
+        await localDb.putRecord('logs', id.toString(), fallback);
+      }
+    } catch (error) {
+      if (!_canUseOffline(error)) rethrow;
+      await localDb.putRecord('logs', id.toString(), merged, queueSync: true, basePayload: basePayload, syncPayload: syncPayload);
+    }
   }
 
   Future<List<QslCard>> cardsForLog(int logId) async {
-    final raw = _data(await _request('GET', '/qsl/by-log/$logId'));
-    if (raw is! List) return const [];
-    return raw.whereType<Map>().map((e) => QslCard.fromJson(Map<String, dynamic>.from(e))).toList(growable: false);
+    try {
+      final raw = _data(await _request('GET', '/qsl/by-log/$logId'));
+      if (raw is! List) return const [];
+      final cards = raw.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+      for (final card in cards) {
+        await localDb.putRecord('qsl_cards', (card['qsl_id'] ?? '').toString(), card);
+        await localDb.putRecord('qsl_log_link', '${card['qsl_id']}:$logId', {'qsl_id': card['qsl_id'], 'log_id': logId});
+      }
+      return cards.map(QslCard.fromJson).toList(growable: false);
+    } catch (error) {
+      if (!_canUseOffline(error)) rethrow;
+      final links = await localDb.listRecords('qsl_log_link');
+      final ids = links.where((link) => (link['log_id'] ?? '').toString() == logId.toString()).map((link) => link['qsl_id']?.toString()).whereType<String>().toSet();
+      final cards = await localDb.listRecords('qsl_cards');
+      return cards.where((card) => ids.contains(card['qsl_id']?.toString())).map(QslCard.fromJson).toList(growable: false);
+    }
   }
 
   Future<List<QsoLog>> logsForCard(String qslId) async {
-    final raw = _data(await _request('GET', '/qsl/${Uri.encodeComponent(qslId)}/logs'));
-    if (raw is! List) return const [];
-    return raw.whereType<Map>().map((e) => QsoLog.fromJson(Map<String, dynamic>.from(e))).toList(growable: false);
+    try {
+      final raw = _data(await _request('GET', '/qsl/${Uri.encodeComponent(qslId)}/logs'));
+      if (raw is! List) return const [];
+      final logs = raw.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+      for (final log in logs) {
+        await localDb.putRecord('logs', (log['id'] ?? '').toString(), log);
+        await localDb.putRecord('qsl_log_link', '$qslId:${log['id']}', {'qsl_id': qslId, 'log_id': log['id']});
+      }
+      return logs.map(QsoLog.fromJson).toList(growable: false);
+    } catch (error) {
+      if (!_canUseOffline(error)) rethrow;
+      final links = await localDb.listRecords('qsl_log_link');
+      final ids = links.where((link) => link['qsl_id']?.toString() == qslId).map((link) => (link['log_id'] ?? '').toString()).toSet();
+      final logs = await localDb.listRecords('logs');
+      return logs.where((log) => ids.contains((log['id'] ?? '').toString())).map(QsoLog.fromJson).toList(growable: false);
+    }
   }
 
-  /// Upload an ADIF file to the server.
-  ///
-  /// The QSLCard-Manager API expects the file as a multipart field named
-  /// `file` at POST /api/logs/import.
   Future<void> importAdifFromBytes(Uint8List bytes, String fileName) async {
-    await _request(
-      'POST',
-      '/logs/import',
-      fileBytes: bytes,
-      fileName: fileName,
-    );
+    await _request('POST', '/logs/import', fileBytes: bytes, fileName: fileName);
+    await syncNow();
   }
 
   Future<List<QslCard>> searchCards({String prefix = '', String status = ''}) async {
-    final raw = _data(await _request('GET', '/qsl/search', query: {'prefix': prefix, 'status': status}));
-    final list = raw is List ? raw : _map(raw)['cards'] ?? [];
-    if (list is! List) return const [];
-    return list.whereType<Map>().map((e) => QslCard.fromJson(Map<String, dynamic>.from(e))).toList();
+    try {
+      final raw = _data(await _request('GET', '/qsl/search', query: {'prefix': prefix, 'status': status}));
+      final list = raw is List ? raw : _map(raw)['cards'] ?? [];
+      if (list is! List) return const [];
+      final cards = list.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+      for (final card in cards) {
+        await localDb.putRecord('qsl_cards', (card['qsl_id'] ?? '').toString(), card);
+        final logIds = card['log_ids'];
+        if (logIds is List) {
+          for (final id in logIds) {
+            await localDb.putRecord('qsl_log_link', '${card['qsl_id']}:$id', {'qsl_id': card['qsl_id'], 'log_id': id});
+          }
+        }
+      }
+      return cards.map(QslCard.fromJson).toList(growable: false);
+    } catch (error) {
+      if (!_canUseOffline(error)) rethrow;
+      final list = await localDb.listRecords('qsl_cards');
+      final links = await localDb.listRecords('qsl_log_link');
+      final statuses = status.split(',').map((value) => value.trim()).where((value) => value.isNotEmpty).toSet();
+      final filtered = list.where((card) {
+        final id = card['qsl_id']?.toString().toUpperCase() ?? '';
+        if (prefix.isNotEmpty && !id.startsWith(prefix.toUpperCase())) return false;
+        if (statuses.isNotEmpty && !statuses.contains(card['status']?.toString())) return false;
+        return true;
+      }).map((card) {
+        final id = card['qsl_id']?.toString();
+        return <String, dynamic>{
+          ...card,
+          'log_ids': links.where((link) => link['qsl_id']?.toString() == id).map((link) => link['log_id']).toList(),
+        };
+      }).toList()
+        ..sort((a, b) => (b['created_at']?.toString() ?? '').compareTo(a['created_at']?.toString() ?? ''));
+      return filtered.map(QslCard.fromJson).toList(growable: false);
+    }
   }
 
-  Future<QslCard> getCard(String qslId) async => QslCard.fromJson(_map(_data(await _request('GET', '/qsl/${Uri.encodeComponent(qslId)}'))));
+  Future<QslCard> getCard(String qslId) async {
+    try {
+      final data = _map(_data(await _request('GET', '/qsl/${Uri.encodeComponent(qslId)}')));
+      final rawLogs = data['logs'];
+      final logIds = <dynamic>[];
+      if (rawLogs is List) {
+        for (final value in rawLogs.whereType<Map>()) {
+          final log = Map<String, dynamic>.from(value);
+          final id = log['id'];
+          if (id == null) continue;
+          logIds.add(id);
+          await localDb.putRecord('logs', id.toString(), log);
+          await localDb.putRecord('qsl_log_link', '$qslId:$id', {'qsl_id': qslId, 'log_id': id});
+        }
+      }
+      if (data['log_ids'] is List) logIds.addAll(data['log_ids'] as List);
+      data['log_ids'] = logIds.toSet().toList();
+      await localDb.putRecord('qsl_cards', qslId, data);
+      return QslCard.fromJson(data);
+    } catch (error) {
+      if (!_canUseOffline(error)) rethrow;
+      final data = await localDb.getRecord('qsl_cards', qslId);
+      if (data == null) throw QslApiException('本地缓存中没有卡片 $qslId，请连接服务端同步后再查询');
+      final links = await localDb.listRecords('qsl_log_link');
+      data['log_ids'] = links.where((link) => link['qsl_id']?.toString() == qslId).map((link) => link['log_id']).toList();
+      return QslCard.fromJson(data);
+    }
+  }
 
   Future<Map<String, dynamic>> generateCards({
     required List<int> logIds,
@@ -257,12 +653,14 @@ class QslApi {
     required String mode,
     String qslMessage = 'PSE',
   }) async {
-    return _map(await _request('POST', '/qsl/generate', body: {
+    final response = _map(await _request('POST', '/qsl/generate', body: {
       'log_ids': logIds,
       'direction': direction,
       'mode': mode,
       if (direction == 'TC') 'qsl_message': qslMessage,
     }));
+    await syncNow();
+    return response;
   }
 
   Future<Map<String, dynamic>> addPrintQueue({
@@ -271,86 +669,257 @@ class QslApi {
     required List<int> logIds,
     String qslMessage = 'PSE',
   }) async {
-    return _map(await _request('POST', '/print/queue', body: {
+    final job = <String, dynamic>{
+      'client_job_id': LocalDatabase.newId(),
       'type': 'qsl_label',
       'qsl_id': qslId,
       'layout': direction == 'TC' ? 1 : 2,
       'log_ids': logIds,
       'qsl_message': qslMessage,
-    }));
+      'status': 'ready',
+      'created_at': DateTime.now().toUtc().toIso8601String(),
+    };
+    await localDb.enqueuePrintJob(job);
+    final synced = await syncNow();
+    return {
+      'success': true,
+      'data': job,
+      'offline_pending': !synced,
+      'message': synced ? '已加入服务器打印队列' : '已缓存到本机打印队列，连接服务端后自动推送',
+    };
   }
 
-  Future<Map<String, dynamic>> scanCard(String qslId) async => _map(await _request('POST', '/qsl/scan', body: {'qsl_id': qslId}));
+  Future<Map<String, dynamic>> scanCard(String qslId) async {
+    try {
+      final response = _map(await _request('POST', '/qsl/scan', body: {'qsl_id': qslId}));
+      final data = _map(response['data']);
+      await _cacheScanResult(qslId, data);
+      try {
+        await getCard(qslId);
+        await logsForCard(qslId);
+      } catch (_) {
+        // The scan itself succeeded. A later delta sync can hydrate card details.
+      }
+      return response;
+    } catch (error) {
+      if (!_canUseOffline(error)) rethrow;
+      final card = await localDb.getRecord('qsl_cards', qslId);
+      if (card == null) throw QslApiException('本地没有卡片 $qslId 的缓存，请先连接服务端同步卡片数据');
+      final links = await localDb.listRecords('qsl_log_link');
+      final logIds = links.where((link) => link['qsl_id']?.toString() == qslId).map((link) => int.tryParse((link['log_id'] ?? '').toString())).whereType<int>().toList();
+      if (logIds.isEmpty) throw QslApiException('卡片 $qslId 没有关联 QSO 缓存，暂时无法离线出入库');
+      final direction = card['direction']?.toString() ?? '';
+      if (direction != 'TC' && direction != 'RC') throw QslApiException('卡片方向无效，无法执行出入库');
+      final date = DateTime.now().toIso8601String().substring(0, 10).replaceAll('-', '');
+      final dateField = direction == 'TC' ? 'qsl_sent_date' : 'qsl_rcvd_date';
+      if (logIds.isNotEmpty) {
+        final first = await localDb.getRecord('logs', logIds.first.toString());
+        if (first?[dateField]?.toString() == date) {
+          return {'success': true, 'message': '今日已处理（$date）', 'already_processed': true, 'offline_pending': false};
+        }
+      }
+      final status = direction == 'TC' ? 'out_stock' : 'in_stock';
+      await localDb.applyOfflineScan(
+        qslId: qslId,
+        logIds: logIds,
+        dateField: dateField,
+        date: date,
+        status: status,
+        card: card,
+        direction: direction,
+      );
+      final firstLog = await localDb.getRecord('logs', logIds.first.toString()) ?? <String, dynamic>{};
+      final outbound = direction == 'TC';
+      return {
+        'success': true,
+        'message': outbound ? '已离线出库，等待同步（日期：$date）' : '已离线入库，等待同步（日期：$date）',
+        'offline_pending': true,
+        'data': {
+          'qsl_id': qslId,
+          'direction': direction,
+          'status': status,
+          'date': date,
+          'updated_logs': logIds.length,
+          'callsign': firstLog['station_callsign'],
+          'station_callsign': firstLog['my_callsign'],
+          'log_count': logIds.length,
+        },
+      };
+    }
+  }
+
+  Future<void> _cacheScanResult(String qslId, Map<String, dynamic> data) async {
+    if (data.isEmpty) return;
+    final card = await localDb.getRecord('qsl_cards', qslId) ?? <String, dynamic>{'qsl_id': qslId};
+    if (data['status'] != null) card['status'] = data['status'];
+    if (data['direction'] != null) card['direction'] = data['direction'];
+    // Keep the previous server timestamp so the next delta can supersede this
+    // lightweight cache update with the server's authoritative version.
+    await localDb.putRecord('qsl_cards', qslId, card);
+    final direction = data['direction']?.toString();
+    final date = data['date']?.toString();
+    if (direction != 'TC' && direction != 'RC') return;
+    final links = await localDb.listRecords('qsl_log_link');
+    final ids = links.where((link) => link['qsl_id']?.toString() == qslId).map((link) => (link['log_id'] ?? '').toString());
+    final dateField = direction == 'TC' ? 'qsl_sent_date' : 'qsl_rcvd_date';
+    for (final id in ids) {
+      final log = await localDb.getRecord('logs', id);
+      if (log == null) continue;
+      log[dateField] = date;
+      await localDb.putRecord('logs', id, log);
+    }
+  }
 
   Future<void> removeCardLog(String qslId, int logId) async {
-    await _request('DELETE', '/qsl/$qslId/log/$logId');
+    try {
+      await _request('DELETE', '/qsl/$qslId/log/$logId');
+      await localDb.deleteCardLogLink(qslId, logId);
+      await syncNow();
+    } catch (error) {
+      if (!_canUseOffline(error)) rethrow;
+      await localDb.deleteCardLogLink(qslId, logId, queueSync: true);
+    }
   }
-
 
   Future<({List<AddressEntry> entries, int total, int pages})> addresses({int page = 1, int limit = 30, String search = ''}) async {
-    final raw = await _request('GET', '/address', query: {
-      'page': page,
-      'limit': limit,
-      'search': search,
-    });
-
-    // The web client receives response.data directly as an array.  Accept
-    // both that shape and an object wrapper such as {addresses: [...]} so
-    // the mobile client stays compatible with the current API.
-    final unwrapped = _data(raw);
-    final rawMap = _map(raw);
-    final dataMap = _map(unwrapped);
-    final rows = unwrapped is List
-        ? unwrapped
-        : (dataMap['addresses'] ?? dataMap['items'] ?? []);
-    final pagination = _map(rawMap['pagination'] ?? dataMap['pagination']);
-    final list = rows is List ? rows : const [];
-    final totalValue = pagination['total'] ?? dataMap['total'] ?? rawMap['total'] ?? list.length;
-    final pagesValue = pagination['pages'] ?? dataMap['pages'] ?? rawMap['pages'] ?? 1;
-    return (
-      entries: list
-          .whereType<Map>()
-          .map((e) => AddressEntry.fromJson(Map<String, dynamic>.from(e)))
-          .toList(),
-      total: totalValue is num ? totalValue.toInt() : int.tryParse(totalValue.toString()) ?? list.length,
-      pages: pagesValue is num ? pagesValue.toInt() : int.tryParse(pagesValue.toString()) ?? 1,
-    );
+    try {
+      final raw = await _request('GET', '/address', query: {'page': page, 'limit': limit, 'search': search});
+      final unwrapped = _data(raw);
+      final rawMap = _map(raw);
+      final dataMap = _map(unwrapped);
+      final rows = unwrapped is List ? unwrapped : (dataMap['addresses'] ?? dataMap['items'] ?? []);
+      final pagination = _map(rawMap['pagination'] ?? dataMap['pagination']);
+      final list = rows is List ? rows : const [];
+      final values = list.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+      for (final record in values) {
+        await localDb.putRecord('addresses', (record['callsign'] ?? '').toString(), record);
+      }
+      final totalValue = pagination['total'] ?? dataMap['total'] ?? rawMap['total'] ?? list.length;
+      final pagesValue = pagination['pages'] ?? dataMap['pages'] ?? rawMap['pages'] ?? 1;
+      return (
+        entries: values.map(AddressEntry.fromJson).toList(),
+        total: totalValue is num ? totalValue.toInt() : int.tryParse(totalValue.toString()) ?? list.length,
+        pages: pagesValue is num ? pagesValue.toInt() : int.tryParse(pagesValue.toString()) ?? 1,
+      );
+    } catch (error) {
+      if (!_canUseOffline(error)) rethrow;
+      final records = await localDb.listRecords('addresses');
+      final filtered = records.where((item) => search.isEmpty || (item['callsign']?.toString().toUpperCase().contains(search.toUpperCase()) ?? false) || (item['name']?.toString().toUpperCase().contains(search.toUpperCase()) ?? false)).toList()
+        ..sort((a, b) => (a['callsign']?.toString() ?? '').compareTo(b['callsign']?.toString() ?? ''));
+      final start = ((page - 1) * limit).clamp(0, filtered.length).toInt();
+      final end = (start + limit).clamp(start, filtered.length).toInt();
+      final total = filtered.length;
+      return (entries: filtered.sublist(start, end).map(AddressEntry.fromJson).toList(), total: total, pages: total == 0 ? 1 : (total / limit).ceil());
+    }
   }
 
-  Future<AddressEntry> address(String callsign) async => AddressEntry.fromJson(_map(_data(await _request('GET', '/address/callsign/${Uri.encodeComponent(callsign)}'))));
+  Future<AddressEntry> address(String callsign) async {
+    final key = callsign.toUpperCase();
+    try {
+      final data = _map(_data(await _request('GET', '/address/callsign/${Uri.encodeComponent(key)}')));
+      await localDb.putRecord('addresses', key, data);
+      return AddressEntry.fromJson(data);
+    } catch (error) {
+      if (!_canUseOffline(error)) rethrow;
+      final data = await localDb.getRecord('addresses', key);
+      if (data == null) throw QslApiException('本地地址簿中没有 $key');
+      return AddressEntry.fromJson(data);
+    }
+  }
 
-  Future<void> createAddress(Map<String, dynamic> payload) async => _request('POST', '/address', body: payload);
+  Future<void> createAddress(Map<String, dynamic> payload) async => _saveAddress(payload);
 
-  Future<void> updateAddress(String callsign, Map<String, dynamic> payload) async => _request('POST', '/address', body: {'callsign': callsign, ...payload});
+  Future<void> updateAddress(String callsign, Map<String, dynamic> payload) async => _saveAddress({'callsign': callsign, ...payload});
 
-  Future<void> deleteAddress(String callsign) async => _request('DELETE', '/address/$callsign');
+  Future<void> _saveAddress(Map<String, dynamic> payload) async {
+    final callsign = (payload['callsign'] ?? '').toString().trim().toUpperCase();
+    if (callsign.isEmpty) throw const QslApiException('呼号不能为空');
+    final existing = await localDb.getRecord('addresses', callsign);
+    final merged = <String, dynamic>{
+      if (existing != null) ...existing,
+      ...payload,
+      'callsign': callsign,
+      'updated_at': DateTime.now().toUtc().toIso8601String(),
+    };
+    final syncPayload = <String, dynamic>{...payload, 'callsign': callsign, 'updated_at': merged['updated_at']};
+    final basePayload = <String, dynamic>{for (final key in syncPayload.keys) if (existing?.containsKey(key) == true) key: existing![key]};
+    try {
+      await _request('POST', '/address', body: merged);
+      try {
+        final authoritative = _map(_data(await _request('GET', '/address/callsign/${Uri.encodeComponent(callsign)}')));
+        await localDb.putRecord('addresses', callsign, authoritative);
+      } catch (_) {
+        final fallback = <String, dynamic>{...merged};
+        if (existing?['updated_at'] != null) {
+          fallback['updated_at'] = existing!['updated_at'];
+        } else {
+          fallback.remove('updated_at');
+        }
+        await localDb.putRecord('addresses', callsign, fallback);
+      }
+    } catch (error) {
+      if (!_canUseOffline(error)) rethrow;
+      await localDb.putRecord('addresses', callsign, merged, queueSync: true, basePayload: existing == null ? null : basePayload, syncPayload: syncPayload);
+    }
+  }
+
+  Future<void> deleteAddress(String callsign) async {
+    final key = callsign.toUpperCase();
+    try {
+      await _request('DELETE', '/address/$key');
+      await localDb.deleteRecord('addresses', key);
+    } catch (error) {
+      if (!_canUseOffline(error)) rethrow;
+      await localDb.deleteRecord('addresses', key, queueSync: true);
+    }
+  }
 
   Future<AddressEntry?> defaultSender() async {
     try {
       final map = _map(_data(await _request('GET', '/address/sender/default')));
       if (map.isEmpty) return null;
+      await localDb.putRecord('sender_default', '1', map);
       return AddressEntry.fromJson(map);
-    } catch (_) {
-      return null;
+    } catch (error) {
+      if (!_canUseOffline(error)) return null;
+      final map = await localDb.getRecord('sender_default', '1');
+      return map == null ? null : AddressEntry.fromJson(map);
     }
   }
 
-  Future<void> setDefaultSender(Map<String, dynamic> payload) async => _request('PUT', '/address/sender/default', body: payload);
+  Future<void> setDefaultSender(Map<String, dynamic> payload) async {
+    final old = await localDb.getRecord('sender_default', '1');
+    final updatedAt = DateTime.now().toUtc().toIso8601String();
+    final merged = <String, dynamic>{'id': 1, ...?old, ...payload, 'updated_at': updatedAt};
+    final syncPayload = <String, dynamic>{'id': 1, ...payload, 'updated_at': updatedAt};
+    final basePayload = <String, dynamic>{for (final key in syncPayload.keys) if (old?.containsKey(key) == true) key: old![key]};
+    try {
+      await _request('PUT', '/address/sender/default', body: payload);
+      try {
+        final authoritative = _map(_data(await _request('GET', '/address/sender/default')));
+        await localDb.putRecord('sender_default', '1', authoritative);
+      } catch (_) {
+        final fallback = <String, dynamic>{...merged};
+        if (old?['updated_at'] != null) {
+          fallback['updated_at'] = old!['updated_at'];
+        } else {
+          fallback.remove('updated_at');
+        }
+        await localDb.putRecord('sender_default', '1', fallback);
+      }
+    } catch (error) {
+      if (!_canUseOffline(error)) rethrow;
+      await localDb.putRecord('sender_default', '1', merged, queueSync: true, basePayload: old == null ? null : basePayload, syncPayload: syncPayload);
+    }
+  }
 
-  /// Push an address label to the server-side print queue.
-  ///
-  /// `address` and `country` are independent address-book fields.
-  /// The mobile client never derives one from the other. The address is
-  /// submitted exactly as entered; `country` is included only when the user
-  /// actually provided a non-empty country/region value.
-  Future<Map<String, dynamic>> printAddressLabel(
-    AddressEntry entry, {
-    required String direction,
-  }) async {
+  Future<Map<String, dynamic>> printAddressLabel(AddressEntry entry, {required String direction}) async {
     if (direction != 'FROM' && direction != 'TO') {
       throw ArgumentError.value(direction, 'direction', '必须为 FROM 或 TO');
     }
 
+    // The mobile client never derives one from the other. Keep country as an
+    // independent optional field so label payloads preserve the user's entry.
     final address = <String, dynamic>{
       'name': entry.name.trim(),
       'address': entry.address.trim(),
@@ -359,30 +928,44 @@ class QslApi {
       'type': direction == 'FROM' ? 'sender' : 'receiver',
       'direction': direction,
     };
-
     final country = entry.country.trim();
-    if (country.isNotEmpty) {
-      address['country'] = country;
-    }
-
-    return _map(await _request('POST', '/print/queue', body: {
+    if (country.isNotEmpty) address['country'] = country;
+    final job = <String, dynamic>{
+      'client_job_id': LocalDatabase.newId(),
       'type': 'address_label',
       'direction': direction,
       if (direction == 'FROM') 'sender': address,
       if (direction == 'TO') 'receiver': address,
-    }));
+      'status': 'ready',
+      'created_at': DateTime.now().toUtc().toIso8601String(),
+    };
+    await localDb.enqueuePrintJob(job);
+    final synced = await syncNow();
+    return {
+      'success': true,
+      'data': job,
+      'offline_pending': !synced,
+      'message': synced ? '已加入服务器打印队列' : '已缓存到本机打印队列，连接服务端后自动推送',
+    };
   }
 
   Future<Map<String, dynamic>> config() async => _map(_data(await _request('GET', '/config')));
-
   Future<void> updateConfig(Map<String, dynamic> payload) async => _request('PUT', '/config', body: payload);
 
   Future<List<String>> callsigns() async {
-    final raw = _data(await _request('GET', '/config/callsigns'));
-    if (raw is List) return raw.map((e) => e.toString()).toList();
-    final list = _map(raw)['callsigns'] ?? [];
-    if (list is! List) return const [];
-    return list.map((e) => e.toString()).toList();
+    try {
+      final raw = _data(await _request('GET', '/config/callsigns'));
+      final list = raw is List ? raw : _map(raw)['callsigns'] ?? [];
+      if (list is! List) return const [];
+      final values = list.map((value) => value.toString()).toList(growable: false);
+      for (final callsign in values) {
+        await localDb.putRecord('callsigns', callsign, {'callsign': callsign});
+      }
+      return values;
+    } catch (error) {
+      if (!_canUseOffline(error)) rethrow;
+      final records = await localDb.listRecords('callsigns');
+      return records.map((record) => record['callsign']?.toString() ?? '').where((value) => value.isNotEmpty).toList()..sort();
+    }
   }
-
 }

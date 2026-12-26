@@ -1,0 +1,3 @@
+SOURCE PACKAGE NOTE
+
+The original repository contains font binaries with extensions .ttf/.otf/.woff/.woff2/.eot. Those existing binary assets are intentionally omitted from this generated package. Keep the matching font files from your original checkout/source archive in their original paths. The accompanying patch does not modify those assets.

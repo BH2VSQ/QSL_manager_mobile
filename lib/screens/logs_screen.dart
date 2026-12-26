@@ -34,7 +34,7 @@ class _LogsScreenState extends State<LogsScreen> {
 
   Future<void> _load() async {
     setState(() {
-      loading = true;
+      loading = widget.controller.online;
       error = null;
       selectedIds.clear();
     });
@@ -259,22 +259,27 @@ class _LogsScreenState extends State<LogsScreen> {
     if (confirm != true || !mounted) return;
 
     var count = 0;
+    var cachedCount = 0;
     for (final entry in entries) {
       final logIds = entry.logIds;
       if (logIds.isEmpty) continue;
       try {
-        await widget.controller.api.addPrintQueue(
+        final result = await widget.controller.api.addPrintQueue(
           qslId: entry.qslId,
           direction: direction,
           logIds: logIds,
         );
         count++;
+        if (result['offline_pending'] == true) cachedCount++;
       } catch (e) {
         if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('补打 ${entry.qslId} 失败：$e')));
       }
     }
     if (mounted && count > 0) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('已将 $count 个标签加入打印队列')));
+      final message = cachedCount == 0
+          ? '已将 $count 个标签推送到服务器打印队列'
+          : '$count 个标签已加入本机队列，其中 $cachedCount 个等待联网推送';
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
     }
   }
 

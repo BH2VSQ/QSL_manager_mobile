@@ -64,11 +64,12 @@ class _AddressBookScreenState extends State<AddressBookScreen> {
     if (direction == null || !mounted) return;
 
     try {
-      await widget.controller.api.printAddressLabel(entry, direction: direction);
+      final result = await widget.controller.api.printAddressLabel(entry, direction: direction);
       if (!mounted) return;
       final label = direction == 'FROM' ? 'FROM（发自）' : 'TO（发往）';
+      final message = result['message']?.toString() ?? '地址标签任务已加入队列';
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已将 ${entry.callsign} 的 $label 地址标签推送到服务器打印队列')),
+        SnackBar(content: Text('${entry.callsign} 的 $label 地址标签：$message')),
       );
     } catch (e) {
       if (mounted) {
