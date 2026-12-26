@@ -502,7 +502,7 @@ class QslApi {
     } catch (error) {
       if (!_canUseOffline(error)) rethrow;
       final data = await localDb.getRecord('logs', id.toString());
-      if (data == null) throw QslApiException('本地没有这条 QSO 记录，请连接服务端完成首次同步');
+      if (data == null) throw const QslApiException('本地没有这条 QSO 记录，请连接服务端完成首次同步');
       final links = await localDb.listRecords('qsl_log_link');
       final cardRecords = await localDb.listRecords('qsl_cards');
       final cardIds = links.where((link) => (link['log_id'] ?? '').toString() == id.toString()).map((link) => link['qsl_id']?.toString()).whereType<String>().toSet();
@@ -709,7 +709,7 @@ class QslApi {
       final logIds = links.where((link) => link['qsl_id']?.toString() == qslId).map((link) => int.tryParse((link['log_id'] ?? '').toString())).whereType<int>().toList();
       if (logIds.isEmpty) throw QslApiException('卡片 $qslId 没有关联 QSO 缓存，暂时无法离线出入库');
       final direction = card['direction']?.toString() ?? '';
-      if (direction != 'TC' && direction != 'RC') throw QslApiException('卡片方向无效，无法执行出入库');
+      if (direction != 'TC' && direction != 'RC') throw const QslApiException('卡片方向无效，无法执行出入库');
       final date = DateTime.now().toIso8601String().substring(0, 10).replaceAll('-', '');
       final dateField = direction == 'TC' ? 'qsl_sent_date' : 'qsl_rcvd_date';
       if (logIds.isNotEmpty) {
@@ -836,7 +836,7 @@ class QslApi {
     if (callsign.isEmpty) throw const QslApiException('呼号不能为空');
     final existing = await localDb.getRecord('addresses', callsign);
     final merged = <String, dynamic>{
-      if (existing != null) ...existing,
+      ...?existing,
       ...payload,
       'callsign': callsign,
       'updated_at': DateTime.now().toUtc().toIso8601String(),
