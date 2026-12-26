@@ -8,7 +8,7 @@
 
 向 `main` 分支 push（每次 commit 被 push 到 main）会自动执行：
 
-1. 安装 Flutter 3.41.0 与 Java 17。
+1. 安装 Flutter 3.47.0 与 Java 17（满足 AGP 9 Built-in Kotlin 要求）。
 2. 读取 `pubspec.yaml` 的版本名。
 3. 使用 GitHub Actions 的运行编号生成唯一 `versionCode`。
 4. 使用 GitHub Secrets 中的正式 keystore 签名 APK。
