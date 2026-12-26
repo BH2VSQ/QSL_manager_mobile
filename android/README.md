@@ -9,10 +9,10 @@
 
 ## 当前 Android 工具链
 
-- Flutter：3.47.0 或更高版本
-- Dart：3.12.0 或更高版本
-- Android Gradle Plugin：9.1.1
-- Gradle Wrapper：9.3.1
+- Flutter：3.50.0 或更高版本（CI 固定使用 3.50.4）
+- Dart：3.14.0 或更高版本
+- Android Gradle Plugin：9.3.1
+- Gradle Wrapper：9.5.0
 - Java/JDK：17
 - Kotlin：使用 AGP 9 Built-in Kotlin，不再显式应用 Kotlin Gradle Plugin
 
