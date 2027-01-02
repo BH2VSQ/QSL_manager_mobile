@@ -568,27 +568,29 @@ class _LogsScreenState extends State<LogsScreen> {
                       height: 260,
                       child: displayedCandidates.isEmpty
                           ? Center(child: Text(searching ? '正在搜索…' : '没有可选编号，请搜索呼号或编号'))
-                          : ListView.builder(
-                              itemCount: displayedCandidates.length,
-                              itemBuilder: (context, index) {
-                                final card = displayedCandidates[index];
-                                final isDetected = detectedIds.contains(card.qslId);
-                                final sourceLabel = isDetected ? '已关联所选日志' : '搜索结果';
-                                final details = <String>[
-                                  sourceLabel,
-                                  if (card.callsigns.isNotEmpty) card.callsigns.join(' / '),
-                                  if (card.status.isNotEmpty) card.status,
-                                  if (card.logCount > 0) '${card.logCount} 条日志',
-                                ].join('  ·  ');
-                                return RadioListTile<String>(
-                                  dense: true,
-                                  value: card.qslId,
-                                  groupValue: selectedQslId,
-                                  onChanged: (value) => setDialogState(() => selectedQslId = value),
-                                  title: Text(card.qslId, style: const TextStyle(fontWeight: FontWeight.w600)),
-                                  subtitle: Text(details, maxLines: 2, overflow: TextOverflow.ellipsis),
-                                );
-                              },
+                          : RadioGroup<String>(
+                              groupValue: selectedQslId,
+                              onChanged: (value) => setDialogState(() => selectedQslId = value),
+                              child: ListView.builder(
+                                itemCount: displayedCandidates.length,
+                                itemBuilder: (context, index) {
+                                  final card = displayedCandidates[index];
+                                  final isDetected = detectedIds.contains(card.qslId);
+                                  final sourceLabel = isDetected ? '已关联所选日志' : '搜索结果';
+                                  final details = <String>[
+                                    sourceLabel,
+                                    if (card.callsigns.isNotEmpty) card.callsigns.join(' / '),
+                                    if (card.status.isNotEmpty) card.status,
+                                    if (card.logCount > 0) '${card.logCount} 条日志',
+                                  ].join('  ·  ');
+                                  return RadioListTile<String>(
+                                    dense: true,
+                                    value: card.qslId,
+                                    title: Text(card.qslId, style: const TextStyle(fontWeight: FontWeight.w600)),
+                                    subtitle: Text(details, maxLines: 2, overflow: TextOverflow.ellipsis),
+                                  );
+                                },
+                              ),
                             ),
                     ),
                   ],
