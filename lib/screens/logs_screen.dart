@@ -99,6 +99,7 @@ class _LogsScreenState extends State<LogsScreen> {
     // Match the website editor: use the configured primary callsign when it
     // belongs to the callsign list, otherwise use the sole saved callsign.
     var myCallsign = '';
+    var availableCallsigns = <String>[];
     try {
       final savedCallsigns = await widget.controller.api.callsigns();
       String primaryCallsign = '';
@@ -110,7 +111,13 @@ class _LogsScreenState extends State<LogsScreen> {
           // The cached callsign list is still useful while the server is offline.
         }
       }
-      final normalizedCallsigns = savedCallsigns.map((value) => value.trim().toUpperCase()).where((value) => value.isNotEmpty).toList();
+      final normalizedCallsigns = savedCallsigns
+          .map((value) => value.trim().toUpperCase())
+          .where((value) => value.isNotEmpty)
+          .toSet()
+          .toList()
+        ..sort();
+      availableCallsigns = normalizedCallsigns;
       if (primaryCallsign.isNotEmpty && normalizedCallsigns.contains(primaryCallsign)) {
         myCallsign = primaryCallsign;
       } else if (normalizedCallsigns.length == 1) {
@@ -136,6 +143,25 @@ class _LogsScreenState extends State<LogsScreen> {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
+                        DropdownButtonFormField<String>(
+                          initialValue: availableCallsigns.contains(myCallsign) ? myCallsign : null,
+                          decoration: const InputDecoration(labelText: '我方呼号 *'),
+                          hint: const Text('选择我方呼号'),
+                          items: availableCallsigns
+                              .map((callsign) => DropdownMenuItem<String>(
+                                    value: callsign,
+                                    child: Text(callsign),
+                                  ))
+                              .toList(growable: false),
+                          validator: (value) {
+                            if (availableCallsigns.isNotEmpty && (value == null || value.isEmpty)) {
+                              return '请选择我方呼号';
+                            }
+                            return null;
+                          },
+                          onChanged: (value) => setDialogState(() => myCallsign = value ?? ''),
+                        ),
+                        const SizedBox(height: 12),
                         TextFormField(
                           controller: stationCallsign,
                           autofocus: true,

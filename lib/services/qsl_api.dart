@@ -1609,7 +1609,24 @@ class QslApi {
       final raw = _data(await _request('GET', '/config/callsigns'));
       final list = raw is List ? raw : _map(raw)['callsigns'] ?? [];
       if (list is! List) return const [];
-      final values = list.map((value) => value.toString()).toList(growable: false);
+      final values = list
+          .map((value) => value.toString().trim().toUpperCase())
+          .where((value) => value.isNotEmpty)
+          .toSet()
+          .toList()
+        ..sort();
+
+      // Treat the server response as the authoritative callsign snapshot.
+      // Remove stale cached entries as well as adding new ones, so a callsign
+      // deleted on the web is not offered by the mobile app while offline.
+      final cached = await localDb.listRecords('callsigns');
+      final current = values.toSet();
+      for (final record in cached) {
+        final cachedCallsign = (record['callsign'] ?? '').toString().trim().toUpperCase();
+        if (cachedCallsign.isNotEmpty && !current.contains(cachedCallsign)) {
+          await localDb.deleteRecord('callsigns', cachedCallsign);
+        }
+      }
       for (final callsign in values) {
         await localDb.putRecord('callsigns', callsign, {'callsign': callsign});
       }
