@@ -21,6 +21,7 @@ class AppController extends ChangeNotifier {
   static const _nfcEnabledKey = 'nfc_enabled';
   static const _queryBaseUrlKey = 'nfc_query_base_url';
   static const _nfcPasswordKey = 'nfc_password';
+  static const _offlineQslNumberingKey = 'offline_qsl_numbering_enabled';
 
   final SharedPreferencesAsync preferences;
   final QslApi api;
@@ -33,6 +34,7 @@ class AppController extends ChangeNotifier {
   bool darkMode = true;
   int connectionRevision = 0;
   bool nfcEnabled = false;
+  bool offlineQslNumberingEnabled = false;
   String queryBaseUrl = '';
   String nfcPassword = '';
   int pendingChanges = 0;
@@ -69,6 +71,7 @@ class AppController extends ChangeNotifier {
     final nfcEnabled = await prefs.getBool(_nfcEnabledKey) ?? false;
     final queryBaseUrl = await prefs.getString(_queryBaseUrlKey) ?? '';
     final nfcPassword = await prefs.getString(_nfcPasswordKey) ?? '';
+    final offlineQslNumberingEnabled = await prefs.getBool(_offlineQslNumberingKey) ?? false;
     final localDb = await LocalDatabase.open();
     return AppController(
       preferences: prefs,
@@ -79,7 +82,8 @@ class AppController extends ChangeNotifier {
       ..darkMode = darkMode
       ..nfcEnabled = nfcEnabled
       ..queryBaseUrl = queryBaseUrl
-      ..nfcPassword = nfcPassword;
+      ..nfcPassword = nfcPassword
+      ..offlineQslNumberingEnabled = offlineQslNumberingEnabled;
   }
 
   Future<void> setBaseUrl(String value) async {
@@ -107,6 +111,12 @@ class AppController extends ChangeNotifier {
   Future<void> setNfcEnabled(bool value) async {
     nfcEnabled = value;
     await preferences.setBool(_nfcEnabledKey, value);
+    notifyListeners();
+  }
+
+  Future<void> setOfflineQslNumberingEnabled(bool value) async {
+    offlineQslNumberingEnabled = value;
+    await preferences.setBool(_offlineQslNumberingKey, value);
     notifyListeners();
   }
 
@@ -224,6 +234,7 @@ class AppController extends ChangeNotifier {
     'nfc_enabled': nfcEnabled,
     'nfc_query_base_url': queryBaseUrl,
     'nfc_password': nfcPassword,
+    'offline_qsl_numbering_enabled': offlineQslNumberingEnabled,
   };
 
   Future<Uint8List> exportPack() => localDb.exportPack(settings: portableSettings);
@@ -262,6 +273,10 @@ class AppController extends ChangeNotifier {
       if (settings['nfc_password'] is String) {
         nfcPassword = settings['nfc_password'] as String;
         await preferences.setString(_nfcPasswordKey, nfcPassword);
+      }
+      if (settings['offline_qsl_numbering_enabled'] is bool) {
+        offlineQslNumberingEnabled = settings['offline_qsl_numbering_enabled'] as bool;
+        await preferences.setBool(_offlineQslNumberingKey, offlineQslNumberingEnabled);
       }
       online = false;
       api.offlineMode = true;

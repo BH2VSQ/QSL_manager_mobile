@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' show max;
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
@@ -511,6 +512,54 @@ class QslApi {
     }
   }
 
+  Future<Map<String, dynamic>> createLog(Map<String, dynamic> payload) async {
+    // Only create a new local record when the app already knows it is offline.
+    // A request that times out after reaching the server may already have been
+    // committed; retrying it locally would create a duplicate QSO on sync.
+    final offlineAtStart = offlineMode;
+    final now = DateTime.now().toUtc().toIso8601String();
+    final normalized = <String, dynamic>{
+      ...payload,
+      'qsl_sent': payload['qsl_sent'] ?? 'N',
+      'qsl_rcvd': payload['qsl_rcvd'] ?? 'N',
+      'created_at': payload['created_at'] ?? now,
+      'updated_at': payload['updated_at'] ?? now,
+    };
+    try {
+      final response = _map(await _request('POST', '/logs', body: normalized));
+      final data = _map(response['data']);
+      final id = int.tryParse((data['id'] ?? '').toString());
+      if (id == null) throw const FormatException('服务器没有返回新日志 ID');
+      await localDb.putRecord('logs', id.toString(), data);
+      await syncNow();
+      return {'success': true, 'data': data, 'offline_pending': false};
+    } catch (error) {
+      if (!_canUseOffline(error)) rethrow;
+      if (!offlineAtStart) {
+        throw QslApiException('服务器连接在保存过程中中断。为避免重复日志，请确认服务器状态后重试。原始错误：$error');
+      }
+      final id = -DateTime.now().microsecondsSinceEpoch;
+      final localNow = DateTime.now().toUtc();
+      final local = <String, dynamic>{
+        ...normalized,
+        'id': id,
+        'sort_id': localNow.millisecondsSinceEpoch,
+        'created_at': localNow.toIso8601String(),
+        'updated_at': localNow.toIso8601String(),
+      };
+      local['adif_blob'] = jsonEncode(local);
+      await localDb.putRecord(
+        'logs',
+        id.toString(),
+        local,
+        queueSync: true,
+        basePayload: const {},
+        syncPayload: local,
+      );
+      return {'success': true, 'data': local, 'offline_pending': true};
+    }
+  }
+
   Future<void> updateLog(int id, Map<String, dynamic> payload) async {
     final old = await localDb.getRecord('logs', id.toString()) ?? <String, dynamic>{'id': id};
     final updatedAt = DateTime.now().toUtc().toIso8601String();
@@ -651,16 +700,162 @@ class QslApi {
     required List<int> logIds,
     required String direction,
     required String mode,
-    String qslMessage = 'PSE',
+    bool allowOfflineNumbering = false,
   }) async {
-    final response = _map(await _request('POST', '/qsl/generate', body: {
-      'log_ids': logIds,
-      'direction': direction,
-      'mode': mode,
-      if (direction == 'TC') 'qsl_message': qslMessage,
-    }));
-    await syncNow();
-    return response;
+    if (!['RC', 'TC'].contains(direction)) throw const QslApiException('编号方向无效');
+    // If an online allocation request times out after the server committed it,
+    // automatically issuing a second offline number could link the same log to
+    // two cards. Offline numbering is therefore used only when offline mode was
+    // already active before the user initiated the operation.
+    final offlineAtStart = offlineMode;
+    try {
+      final response = _map(await _request('POST', '/qsl/generate', body: {
+        'log_ids': logIds,
+        'direction': direction,
+        'mode': mode,
+        'enqueue_print': false,
+      }));
+      await syncNow();
+      return response;
+    } catch (error) {
+      if (!_canUseOffline(error)) rethrow;
+      if (!allowOfflineNumbering) {
+        throw const QslApiException('当前离线编号分配已关闭，请在设置中启用后重试');
+      }
+      if (!offlineAtStart) {
+        throw QslApiException('服务器连接在编号分配过程中中断。为避免重复颁发编号，请确认服务器状态后重试。原始错误：$error');
+      }
+      return _generateCardsOffline(logIds: logIds, direction: direction, mode: mode);
+    }
+  }
+
+  Future<Map<String, dynamic>> _generateCardsOffline({
+    required List<int> logIds,
+    required String direction,
+    required String mode,
+  }) async {
+    if (logIds.isEmpty) throw const QslApiException('请选择要分配编号的日志');
+    final logs = <Map<String, dynamic>>[];
+    final links = await localDb.listRecords('qsl_log_link');
+    final cards = await localDb.listRecords('qsl_cards');
+    for (final id in logIds.toSet()) {
+      final log = await localDb.getRecord('logs', id.toString());
+      if (log == null) throw QslApiException('本地缓存中缺少日志 $id，无法离线分配编号');
+      final alreadyLinked = links.any((link) =>
+        (link['log_id'] ?? '').toString() == id.toString() &&
+        cards.any((card) => card['qsl_id']?.toString() == link['qsl_id']?.toString() && card['direction']?.toString() == direction));
+      final flag = direction == 'TC' ? log['qsl_sent'] : log['qsl_rcvd'];
+      if (alreadyLinked || flag?.toString().toUpperCase() == 'Y') {
+        throw QslApiException('日志 $id 已有对应方向的 QSL 编号，请先刷新日志列表');
+      }
+      logs.add(log);
+    }
+
+    final year = (DateTime.now().year % 100).toString().padLeft(2, '0');
+    final counterKey = '$year:$direction';
+    final counter = await localDb.getRecord('qsl_serial_counter', counterKey);
+    var serial = int.tryParse((counter?['last_serial'] ?? '0').toString()) ?? 0;
+    final pattern = RegExp('^$year(\\d{6})$direction[0-9A-F]{16}\$', caseSensitive: false);
+    for (final card in cards) {
+      final id = card['qsl_id']?.toString().toUpperCase() ?? '';
+      final match = pattern.firstMatch(id);
+      if (match != null) serial = max(serial, int.tryParse(match.group(1)!) ?? 0);
+    }
+
+    final groups = <List<Map<String, dynamic>>>[];
+    if (mode == 'single') {
+      final callsigns = logs.map((log) => log['station_callsign']?.toString().trim().toUpperCase() ?? '').toSet();
+      if (callsigns.length > 1) throw const QslApiException('合并为一张卡要求所有日志属于同一对方呼号');
+      groups.add(logs);
+    } else {
+      groups.addAll(logs.map((log) => [log]));
+    }
+
+    final now = DateTime.now().toUtc().toIso8601String();
+    final generated = <Map<String, dynamic>>[];
+    for (final group in groups) {
+      serial++;
+      final randomHex = LocalDatabase.newId().replaceAll('-', '').toUpperCase().substring(0, 16);
+      final qslId = '$year${serial.toString().padLeft(6, '0')}$direction$randomHex';
+      final card = <String, dynamic>{
+        'qsl_id': qslId,
+        'direction': direction,
+        'status': 'pending',
+        'created_at': now,
+        'updated_at': now,
+        'log_ids': group.map((log) => log['id']).toList(),
+      };
+      await localDb.putRecord('qsl_cards', qslId, card, queueSync: true, basePayload: const {}, syncPayload: card);
+      final assignedIds = <int>[];
+      for (final log in group) {
+        final id = int.tryParse((log['id'] ?? '').toString());
+        if (id == null) continue;
+        assignedIds.add(id);
+        final link = {'qsl_id': qslId, 'log_id': id};
+        await localDb.putRecord('qsl_log_link', '$qslId:$id', link, queueSync: true, basePayload: const {}, syncPayload: link);
+        final statusField = direction == 'TC' ? 'qsl_sent' : 'qsl_rcvd';
+        final updatedLog = <String, dynamic>{...log, statusField: 'Y', 'updated_at': now};
+        await localDb.putRecord('logs', id.toString(), updatedLog, queueSync: true, basePayload: log, syncPayload: updatedLog);
+      }
+      generated.add({'qsl_id': qslId, 'log_ids': assignedIds});
+    }
+    await localDb.putRecord('qsl_serial_counter', counterKey, {
+      'year': year, 'direction': direction, 'last_serial': serial,
+    });
+    return {
+      'success': true,
+      'data': generated,
+      'print_queue_items': const [],
+      'offline_pending': true,
+      'message': '已在本机离线分配编号，重新连接服务端后自动同步。打印任务需单独加入队列。',
+    };
+  }
+
+  Future<Map<String, dynamic>> mergeLogsIntoCard({
+    required String qslId,
+    required List<int> logIds,
+    required String direction,
+  }) async {
+    try {
+      final response = _map(await _request('POST', '/qsl/merge', body: {
+        'qsl_id': qslId,
+        'log_ids': logIds,
+        'direction': direction,
+      }));
+      await syncNow();
+      return response;
+    } catch (error) {
+      if (!_canUseOffline(error)) rethrow;
+      final card = await localDb.getRecord('qsl_cards', qslId);
+      if (card == null || card['direction']?.toString() != direction) {
+        throw QslApiException('本地没有方向匹配的 QSL 编号 $qslId');
+      }
+      final cards = await localDb.listRecords('qsl_cards');
+      final links = await localDb.listRecords('qsl_log_link');
+      final statusField = direction == 'TC' ? 'qsl_sent' : 'qsl_rcvd';
+      final merged = <int>[];
+      for (final id in logIds.toSet()) {
+        final log = await localDb.getRecord('logs', id.toString());
+        if (log == null) throw QslApiException('本地缓存中缺少日志 $id');
+        final existingLink = links.firstWhere(
+          (link) => (link['log_id'] ?? '').toString() == id.toString() && cards.any((item) =>
+            item['qsl_id']?.toString() == link['qsl_id']?.toString() && item['direction']?.toString() == direction),
+          orElse: () => <String, dynamic>{},
+        );
+        if (existingLink.isNotEmpty) {
+          if (existingLink['qsl_id']?.toString() == qslId) continue;
+          throw QslApiException('日志 $id 已关联到其他 $direction 编号');
+        }
+        if (log[statusField]?.toString().toUpperCase() == 'Y') {
+          throw QslApiException('日志 $id 已标记为已发卡或已收卡');
+        }
+        final link = {'qsl_id': qslId, 'log_id': id};
+        await localDb.putRecord('qsl_log_link', '$qslId:$id', link, queueSync: true, basePayload: const {}, syncPayload: link);
+        await localDb.putRecord('logs', id.toString(), {...log, statusField: 'Y', 'updated_at': DateTime.now().toUtc().toIso8601String()}, queueSync: true, basePayload: log);
+        merged.add(id);
+      }
+      return {'success': true, 'data': {'qsl_id': qslId, 'direction': direction, 'merged_count': merged.length, 'merged_log_ids': merged}, 'offline_pending': true};
+    }
   }
 
   Future<Map<String, dynamic>> addPrintQueue({

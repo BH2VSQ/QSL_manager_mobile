@@ -370,6 +370,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ),
           const SizedBox(height: 10),
+          AnimatedBuilder(
+            animation: widget.controller,
+            builder: (context, _) => ConsolePanel(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const SectionHeader(label: '编号分配策略'),
+                  SwitchListTile.adaptive(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('允许离线分配 QSL 编号', style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700)),
+                    subtitle: const Text('默认关闭。启用后可在无服务器连接时为日志分配编号，待恢复连接后自动同步。', style: TextStyle(fontSize: 8, color: AppPalette.textDim, height: 1.4)),
+                    value: widget.controller.offlineQslNumberingEnabled,
+                    onChanged: widget.controller.setOfflineQslNumberingEnabled,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
           ConsolePanel(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,

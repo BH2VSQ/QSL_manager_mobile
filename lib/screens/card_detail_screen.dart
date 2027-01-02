@@ -71,7 +71,7 @@ class _CardDetailScreenState extends State<CardDetailScreen> {
       final chosen = await showDialog<String>(
         context: context,
         builder: (context) => AlertDialog(
-          title: const Text('选择补打内容'),
+          title: const Text('选择打印内容'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -97,7 +97,7 @@ class _CardDetailScreenState extends State<CardDetailScreen> {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(result['message']?.toString() ?? '标签任务已加入队列')));
       }
     } catch (e) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('补打失败：$e')));
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('打印失败：$e')));
     } finally {
       if (mounted) setState(() => reprinting = false);
     }
@@ -184,7 +184,7 @@ class _CardDetailScreenState extends State<CardDetailScreen> {
                                   child: FilledButton.icon(
                                     onPressed: reprinting ? null : _reprint,
                                     icon: reprinting ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.print_outlined),
-                                    label: Text(reprinting ? '打印队列中…' : '补打标签'),
+                                    label: Text(reprinting ? '打印队列中…' : '打印标签'),
                                   ),
                                 ),
                                 const SizedBox(width: 8),

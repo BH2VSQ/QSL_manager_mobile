@@ -52,6 +52,175 @@ class _LogsScreenState extends State<LogsScreen> {
     if (mounted) setState(() => loading = false);
   }
 
+  Future<void> _showAddLogMenu() async {
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('添加日志'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.edit_note_outlined),
+              title: const Text('手动输入'),
+              subtitle: const Text('录入一条 QSO 记录'),
+              onTap: () => Navigator.pop(dialogContext, 'manual'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.file_upload_outlined),
+              title: const Text('导入 ADI 文件'),
+              subtitle: const Text('支持 .adi / .adif'),
+              onTap: () => Navigator.pop(dialogContext, 'adif'),
+            ),
+          ],
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('取消'))],
+      ),
+    );
+    if (!mounted) return;
+    if (choice == 'manual') await _addManualLog();
+    if (choice == 'adif') await _importAdif();
+  }
+
+  Future<void> _addManualLog() async {
+    final now = DateTime.now().toUtc();
+    final myCallsign = TextEditingController();
+    final stationCallsign = TextEditingController();
+    final qsoDate = TextEditingController(text: '${now.year.toString().padLeft(4, '0')}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}');
+    final timeOn = TextEditingController(text: '${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}${now.second.toString().padLeft(2, '0')}');
+    final frequency = TextEditingController();
+    final band = TextEditingController();
+    final mode = TextEditingController(text: 'SSB');
+    final rstSent = TextEditingController(text: '59');
+    final rstRcvd = TextEditingController(text: '59');
+    final comment = TextEditingController();
+    final formKey = GlobalKey<FormState>();
+
+    Map<String, dynamic>? payload;
+    try {
+      payload = await showDialog<Map<String, dynamic>>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('手动添加 QSO'),
+          content: SizedBox(
+            width: 440,
+            child: Form(
+              key: formKey,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextFormField(controller: myCallsign, textCapitalization: TextCapitalization.characters, decoration: const InputDecoration(labelText: '我方呼号 *'), validator: (v) => (v == null || v.trim().isEmpty) ? '请输入我方呼号' : null),
+                    TextFormField(controller: stationCallsign, textCapitalization: TextCapitalization.characters, decoration: const InputDecoration(labelText: '对方呼号 *'), validator: (v) => (v == null || v.trim().isEmpty) ? '请输入对方呼号' : null),
+                    Row(children: [
+                      Expanded(child: TextFormField(controller: qsoDate, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '日期 UTC (YYYYMMDD) *'), validator: (v) {
+                        final value = v?.trim() ?? '';
+                        if (!RegExp(r'^\d{8}$').hasMatch(value)) return '日期格式错误';
+                        final parsed = DateTime.tryParse('${value.substring(0, 4)}-${value.substring(4, 6)}-${value.substring(6, 8)}');
+                        if (parsed == null || parsed.year.toString().padLeft(4, '0') != value.substring(0, 4) ||
+                            parsed.month.toString().padLeft(2, '0') != value.substring(4, 6) ||
+                            parsed.day.toString().padLeft(2, '0') != value.substring(6, 8)) {
+                          return '日期无效';
+                        }
+                        return null;
+                      })),
+                      const SizedBox(width: 8),
+                      Expanded(child: TextFormField(controller: timeOn, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '时间 UTC (HHMMSS) *'), validator: (v) {
+                        final value = v?.trim() ?? '';
+                        if (!RegExp(r'^\d{4}(\d{2})?$').hasMatch(value)) return '时间格式错误';
+                        final normalized = value.padRight(6, '0');
+                        final hour = int.parse(normalized.substring(0, 2));
+                        final minute = int.parse(normalized.substring(2, 4));
+                        final second = int.parse(normalized.substring(4, 6));
+                        return hour > 23 || minute > 59 || second > 59 ? '时间超出范围' : null;
+                      })),
+                    ]),
+                    Row(children: [
+                      Expanded(child: TextFormField(controller: frequency, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: '频率 MHz'))),
+                      const SizedBox(width: 8),
+                      Expanded(child: TextFormField(controller: band, decoration: const InputDecoration(labelText: '波段'))),
+                    ]),
+                    TextFormField(controller: mode, textCapitalization: TextCapitalization.characters, decoration: const InputDecoration(labelText: '模式 *'), validator: (v) => (v == null || v.trim().isEmpty) ? '请输入模式' : null),
+                    Row(children: [
+                      Expanded(child: TextFormField(controller: rstSent, decoration: const InputDecoration(labelText: 'RST 发'))),
+                      const SizedBox(width: 8),
+                      Expanded(child: TextFormField(controller: rstRcvd, decoration: const InputDecoration(labelText: 'RST 收'))),
+                    ]),
+                    TextFormField(controller: comment, decoration: const InputDecoration(labelText: '备注'), minLines: 1, maxLines: 3),
+                    const SizedBox(height: 5),
+                    const Align(alignment: Alignment.centerLeft, child: Text('日期和时间按 UTC 保存。', style: TextStyle(fontSize: 8, color: AppPalette.textDim))),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('取消')),
+            FilledButton(
+              onPressed: () {
+                if (!formKey.currentState!.validate()) return;
+                final frequencyValue = double.tryParse(frequency.text.trim());
+                final timeValue = timeOn.text.trim().padRight(6, '0');
+                final bandValue = band.text.trim().isNotEmpty ? band.text.trim().toUpperCase() : _bandFromFrequency(frequencyValue);
+                Navigator.pop(dialogContext, <String, dynamic>{
+                  'my_callsign': myCallsign.text.trim().toUpperCase(),
+                  'station_callsign': stationCallsign.text.trim().toUpperCase(),
+                  'qso_date': qsoDate.text.trim(),
+                  'time_on': timeValue,
+                  'freq': ?frequencyValue,
+                  if (bandValue != null && bandValue.isNotEmpty) 'band': bandValue,
+                  'mode': mode.text.trim().toUpperCase(),
+                  'rst_sent': rstSent.text.trim(),
+                  'rst_rcvd': rstRcvd.text.trim(),
+                  'comment': comment.text.trim(),
+                  'qsl_sent': 'N',
+                  'qsl_rcvd': 'N',
+                });
+              },
+              child: const Text('保存日志'),
+            ),
+          ],
+        ),
+      );
+      if (payload == null || !mounted) return;
+      final result = await widget.controller.api.createLog(payload);
+      final offline = result['offline_pending'] == true;
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(offline ? '日志已保存到本地，联网后自动同步' : '日志已添加')));
+      page = 1;
+      await _load();
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('添加日志失败：$e')));
+    } finally {
+      myCallsign.dispose();
+      stationCallsign.dispose();
+      qsoDate.dispose();
+      timeOn.dispose();
+      frequency.dispose();
+      band.dispose();
+      mode.dispose();
+      rstSent.dispose();
+      rstRcvd.dispose();
+      comment.dispose();
+    }
+  }
+
+  String? _bandFromFrequency(double? frequencyMHz) {
+    if (frequencyMHz == null) return null;
+    const ranges = <(double, double, String)>[
+      (0.1357, 0.1378, '2200m'), (0.472, 0.479, '630m'), (1.8, 2.0, '160m'),
+      (3.5, 4.0, '80m'), (5.25, 5.45, '60m'), (7.0, 7.3, '40m'),
+      (10.1, 10.15, '30m'), (14.0, 14.35, '20m'), (18.068, 18.168, '17m'),
+      (21.0, 21.45, '15m'), (24.89, 24.99, '12m'), (28.0, 29.7, '10m'),
+      (50.0, 54.0, '6m'), (144.0, 148.0, '2m'), (420.0, 450.0, '70cm'),
+      (1240.0, 1300.0, '23cm'),
+    ];
+    for (final range in ranges) {
+      if (frequencyMHz >= range.$1 && frequencyMHz <= range.$2) return range.$3;
+    }
+    return null;
+  }
+
   Future<void> _importAdif() async {
     try {
       final file = await FilePicker.pickFile(type: FileType.custom, allowedExtensions: ['adi', 'adif']);
@@ -117,9 +286,8 @@ class _LogsScreenState extends State<LogsScreen> {
   Future<void> _generateNewCards(List<QsoLog> fresh, String direction) async {
     final sameCallsign = fresh.every((e) => e.stationCallsign.trim().toUpperCase() == fresh.first.stationCallsign.trim().toUpperCase());
     String mode = fresh.length > 1 ? (sameCallsign ? 'single' : 'multi') : 'multi';
-    String qslMessage = 'PSE';
 
-    final result = await showDialog<({String mode, String qslMessage})>(
+    final result = await showDialog<String>(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
         builder: (dialogContext, setDialogState) {
@@ -163,18 +331,6 @@ class _LogsScreenState extends State<LogsScreen> {
                         child: Text('合并为一张卡要求所有选中日志为同一对方呼号。', style: TextStyle(fontSize: 9, color: AppPalette.pink)),
                       ),
                   ],
-                  if (direction == 'TC') ...[
-                    const SizedBox(height: 10),
-                    DropdownButtonFormField<String>(
-                      initialValue: qslMessage,
-                      decoration: const InputDecoration(labelText: '卡片消息'),
-                      items: const [
-                        DropdownMenuItem(value: 'PSE', child: Text('PSE QSL')),
-                        DropdownMenuItem(value: 'TNX', child: Text('QSL TNX')),
-                      ],
-                      onChanged: (value) => setDialogState(() => qslMessage = value ?? 'PSE'),
-                    ),
-                  ],
                 ],
               ),
             ),
@@ -183,7 +339,7 @@ class _LogsScreenState extends State<LogsScreen> {
               FilledButton(
                 onPressed: fresh.length > 1 && mode == 'single' && !sameCallsign
                     ? null
-                    : () => Navigator.pop(dialogContext, (mode: mode, qslMessage: qslMessage)),
+                    : () => Navigator.pop(dialogContext, mode),
                 child: const Text('颁发编号'),
               ),
             ],
@@ -198,18 +354,107 @@ class _LogsScreenState extends State<LogsScreen> {
       final response = await widget.controller.api.generateCards(
         logIds: fresh.map((e) => e.id).toList(growable: false),
         direction: direction,
-        mode: result.mode,
-        qslMessage: result.qslMessage,
+        mode: result,
+        allowOfflineNumbering: widget.controller.offlineQslNumberingEnabled,
       );
       final data = response['data'];
       final cards = data is List ? data.whereType<Map>().toList() : const [];
       final ids = cards.map((e) => e['qsl_id']?.toString()).whereType<String>().where((e) => e.isNotEmpty).toList();
-      final message = StringBuffer('已成功颁发 ${ids.length} 个 QSL 编号，并加入服务器打印队列');
+      final message = StringBuffer(response['offline_pending'] == true
+          ? '已离线分配并缓存 ${ids.length} 个 QSL 编号，联网后自动同步。打印任务需单独加入队列。'
+          : '已分配 ${ids.length} 个 QSL 编号。打印任务需在卡片管理中单独加入队列。');
       if (ids.isNotEmpty) message.write('\n${ids.join('、')}');
       if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message.toString()), duration: const Duration(seconds: 4)));
       await _load();
     } catch (e) {
       if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('颁发失败：$e')));
+    } finally {
+      if (mounted) setState(() => generating = false);
+    }
+  }
+
+  Future<void> _showMergeDirection() async {
+    final direction = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('选择合并方向'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(leading: const Icon(Icons.outbox_outlined), title: const Text('合并至发卡编号（TC）'), onTap: () => Navigator.pop(dialogContext, 'TC')),
+            ListTile(leading: const Icon(Icons.inbox_outlined), title: const Text('合并至收卡编号（RC）'), onTap: () => Navigator.pop(dialogContext, 'RC')),
+          ],
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('取消'))],
+      ),
+    );
+    if (direction != null) await _mergeSelectedIntoExisting(direction);
+  }
+
+  Future<void> _mergeSelectedIntoExisting(String direction) async {
+    if (selectedIds.isEmpty || generating) return;
+    final selected = logs.where((log) => selectedIds.contains(log.id)).toList(growable: false);
+    final unassigned = selected.where((log) => !_hasCardInDirection(log, direction)).toList(growable: false);
+    if (unassigned.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('所选日志均已分配对应方向的编号')));
+      return;
+    }
+
+    setState(() => generating = true);
+    try {
+      final cards = await widget.controller.api.searchCards();
+      final candidates = cards.where((card) => card.direction == direction && card.qslId.isNotEmpty).toList(growable: false);
+      if (candidates.isEmpty) {
+        if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('当前没有可用于合并的${direction == 'TC' ? '发卡' : '收卡'}编号')));
+        return;
+      }
+      String selectedQslId = candidates.first.qslId;
+      final target = await showDialog<String>(
+        context: context,
+        builder: (dialogContext) => StatefulBuilder(
+          builder: (dialogContext, setDialogState) => AlertDialog(
+            title: const Text('合并到已有编号'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('将 ${unassigned.length} 条未分配日志合并至目标编号。'),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  initialValue: selectedQslId,
+                  isExpanded: true,
+                  decoration: const InputDecoration(labelText: '目标 QSL 编号'),
+                  items: candidates.map((card) => DropdownMenuItem(
+                    value: card.qslId,
+                    child: Text('${card.qslId}  ·  ${card.status}  ·  ${card.logCount} 条日志', overflow: TextOverflow.ellipsis),
+                  )).toList(growable: false),
+                  onChanged: (value) => setDialogState(() => selectedQslId = value ?? selectedQslId),
+                ),
+                if (selected.length != unassigned.length) ...[
+                  const SizedBox(height: 8),
+                  Text('已自动跳过 ${selected.length - unassigned.length} 条已有编号日志。', style: const TextStyle(fontSize: 9, color: AppPalette.textDim)),
+                ],
+              ],
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('取消')),
+              FilledButton(onPressed: () => Navigator.pop(dialogContext, selectedQslId), child: const Text('合并')),
+            ],
+          ),
+        ),
+      );
+      if (target == null) return;
+      final response = await widget.controller.api.mergeLogsIntoCard(
+        qslId: target,
+        logIds: unassigned.map((log) => log.id).toList(growable: false),
+        direction: direction,
+      );
+      if (!mounted) return;
+      final offline = response['offline_pending'] == true;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(offline ? '已离线合并到 $target，联网后自动同步' : '已合并到 $target')));
+      await _load();
+    } catch (error) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('合并失败：$error')));
     } finally {
       if (mounted) setState(() => generating = false);
     }
@@ -229,7 +474,7 @@ class _LogsScreenState extends State<LogsScreen> {
     if (qslIds.isEmpty) {
       if (mounted) {
         final label = direction == 'TC' ? '发卡' : '收卡';
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('所选日志已有$label编号，但未读取到编号信息，请在卡片管理中补打')));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('所选日志已有$label编号，但未读取到编号信息，请在卡片管理中打印')));
       }
       return;
     }
@@ -272,7 +517,7 @@ class _LogsScreenState extends State<LogsScreen> {
         count++;
         if (result['offline_pending'] == true) cachedCount++;
       } catch (e) {
-        if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('补打 ${entry.qslId} 失败：$e')));
+        if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('打印 ${entry.qslId} 失败：$e')));
       }
     }
     if (mounted && count > 0) {
@@ -316,7 +561,7 @@ class _LogsScreenState extends State<LogsScreen> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text('以下 $label 编号已存在，是否需要补打标签？', style: const TextStyle(fontSize: 10, color: AppPalette.textDim)),
+              Text('以下 $label 编号已存在，是否需要打印标签？', style: const TextStyle(fontSize: 10, color: AppPalette.textDim)),
               const SizedBox(height: 10),
               for (final entry in entries) ...[
                 Text(entry.qslId, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: AppPalette.cyan)),
@@ -339,7 +584,7 @@ class _LogsScreenState extends State<LogsScreen> {
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('暂不')),
-          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('补打标签')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('打印标签')),
         ],
       ),
     );
@@ -361,7 +606,7 @@ class _LogsScreenState extends State<LogsScreen> {
           padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
           child: Row(children: [
             const Expanded(child: ConsoleTitle(kicker: '数据 / 日志本', title: 'QSO 记录')),
-            IconButton(onPressed: _importAdif, tooltip: '上传 ADIF', icon: const Icon(Icons.file_upload_outlined)),
+            IconButton(onPressed: _showAddLogMenu, tooltip: '添加日志', icon: const Icon(Icons.add_circle_outline)),
           ]),
         ),
         Padding(
@@ -383,15 +628,19 @@ class _LogsScreenState extends State<LogsScreen> {
             padding: const EdgeInsets.symmetric(horizontal: 14),
             child: ConsolePanel(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-              child: Row(children: [
-                Text('已选 $selectedCount 条', style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w700)),
-                const Spacer(),
-                ConsoleAction(icon: Icons.outbox_outlined, label: '发卡', onPressed: generating ? null : () => _generateQsl('TC')),
-                const SizedBox(width: 6),
-                ConsoleAction(icon: Icons.inbox_outlined, label: '收卡', secondary: true, onPressed: generating ? null : () => _generateQsl('RC')),
-                const SizedBox(width: 6),
-                IconButton(onPressed: () => setState(() => selectedIds.clear()), icon: const Icon(Icons.clear, size: 18), tooltip: '取消选择'),
-              ]),
+              child: Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 6,
+                runSpacing: 4,
+                children: [
+                  Text('已选 $selectedCount 条', style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w700)),
+                  ConsoleAction(icon: Icons.outbox_outlined, label: '发卡', onPressed: generating ? null : () => _generateQsl('TC')),
+                  ConsoleAction(icon: Icons.inbox_outlined, label: '收卡', secondary: true, onPressed: generating ? null : () => _generateQsl('RC')),
+                  ConsoleAction(icon: Icons.merge_type, label: '合并编号', secondary: true, onPressed: generating ? null : () => _showMergeDirection()),
+                  IconButton(onPressed: () => setState(() => selectedIds.clear()), icon: const Icon(Icons.clear, size: 18), tooltip: '取消选择'),
+                ],
+              ),
             ),
           ),
         ],
