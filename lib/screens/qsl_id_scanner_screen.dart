@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
 import '../core/app_theme.dart';
+import '../utils/qsl_qr_parser.dart';
 
 class QslIdScannerScreen extends StatefulWidget {
   const QslIdScannerScreen({super.key});
@@ -50,7 +51,7 @@ class _QslIdScannerScreenState extends State<QslIdScannerScreen> with WidgetsBin
 
   void _handleCapture(BarcodeCapture capture) {
     if (detectedCode != null || capture.barcodes.isEmpty) return;
-    final value = capture.barcodes.first.rawValue?.trim();
+    final value = extractQslIdFromQrPayload(capture.barcodes.first.rawValue);
     if (value == null || value.isEmpty) return;
 
     setState(() => detectedCode = value);

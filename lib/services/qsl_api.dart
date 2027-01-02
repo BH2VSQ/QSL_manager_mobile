@@ -5,8 +5,9 @@ import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
-import '../models/models.dart';
 import '../models/address_entry.dart';
+import '../models/models.dart';
+import '../utils/qsl_qr_parser.dart';
 import 'local_database.dart';
 
 String normalizeApiBaseUrl(String input) {
@@ -1331,24 +1332,29 @@ class QslApi {
   }
 
   Future<Map<String, dynamic>> scanCard(String qslId) async {
+    final normalizedQslId = extractQslIdFromQrPayload(qslId);
+    if (normalizedQslId == null || normalizedQslId.isEmpty) {
+      throw const QslApiException('二维码中没有找到有效的 QSL 编号');
+    }
+
     try {
-      final response = _map(await _request('POST', '/qsl/scan', body: {'qsl_id': qslId}));
+      final response = _map(await _request('POST', '/qsl/scan', body: {'qsl_id': normalizedQslId}));
       final data = _map(response['data']);
-      await _cacheScanResult(qslId, data);
+      await _cacheScanResult(normalizedQslId, data);
       try {
-        await getCard(qslId);
-        await logsForCard(qslId);
+        await getCard(normalizedQslId);
+        await logsForCard(normalizedQslId);
       } catch (_) {
         // The scan itself succeeded. A later delta sync can hydrate card details.
       }
       return response;
     } catch (error) {
       if (!_canUseOffline(error)) rethrow;
-      final card = await localDb.getRecord('qsl_cards', qslId);
-      if (card == null) throw QslApiException('本地没有卡片 $qslId 的缓存，请先连接服务端同步卡片数据');
+      final card = await localDb.getRecord('qsl_cards', normalizedQslId);
+      if (card == null) throw QslApiException('本地没有卡片 $normalizedQslId 的缓存，请先连接服务端同步卡片数据');
       final links = await localDb.listRecords('qsl_log_link');
-      final logIds = links.where((link) => link['qsl_id']?.toString() == qslId).map((link) => int.tryParse((link['log_id'] ?? '').toString())).whereType<int>().toList();
-      if (logIds.isEmpty) throw QslApiException('卡片 $qslId 没有关联 QSO 缓存，暂时无法离线出入库');
+      final logIds = links.where((link) => link['qsl_id']?.toString() == normalizedQslId).map((link) => int.tryParse((link['log_id'] ?? '').toString())).whereType<int>().toList();
+      if (logIds.isEmpty) throw QslApiException('卡片 $normalizedQslId 没有关联 QSO 缓存，暂时无法离线出入库');
       final direction = card['direction']?.toString() ?? '';
       if (direction != 'TC' && direction != 'RC') throw const QslApiException('卡片方向无效，无法执行出入库');
       final date = DateTime.now().toIso8601String().substring(0, 10).replaceAll('-', '');
@@ -1361,7 +1367,7 @@ class QslApi {
       }
       final status = direction == 'TC' ? 'out_stock' : 'in_stock';
       await localDb.applyOfflineScan(
-        qslId: qslId,
+        qslId: normalizedQslId,
         logIds: logIds,
         dateField: dateField,
         date: date,
@@ -1376,7 +1382,7 @@ class QslApi {
         'message': outbound ? '已离线出库，等待同步（日期：$date）' : '已离线入库，等待同步（日期：$date）',
         'offline_pending': true,
         'data': {
-          'qsl_id': qslId,
+          'qsl_id': normalizedQslId,
           'direction': direction,
           'status': status,
           'date': date,

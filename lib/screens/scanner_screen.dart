@@ -7,6 +7,7 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 import '../core/app_controller.dart';
 import '../core/app_theme.dart';
 import '../services/nfc_service.dart';
+import '../utils/qsl_qr_parser.dart';
 import '../widgets/console_widgets.dart';
 
 class ScannerScreen extends StatefulWidget {
@@ -98,8 +99,17 @@ class _ScannerScreenState extends State<ScannerScreen> with WidgetsBindingObserv
   }
 
   Future<void> _process(String value) async {
-    final code = value.trim();
-    if (busy || code.isEmpty) return;
+    if (busy) return;
+    final code = extractQslIdFromQrPayload(value);
+    if (code == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('二维码中没有找到 QSL 编号，请确认查询链接包含 ?q=编号。')),
+        );
+      }
+      return;
+    }
+    if (code.isEmpty) return;
 
     // Ignore a rapid re-detection of the label that was just scanned.
     final lastAt = _lastScannedAt;
