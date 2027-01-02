@@ -916,7 +916,7 @@ class QslApi {
     final counterKey = '$yearCode:$direction';
     final counter = await localDb.getRecord('qsl_serial_counter', counterKey);
     var serial = int.tryParse((counter?['last_serial'] ?? '0').toString()) ?? 0;
-    final pattern = RegExp('^${yearCode}(\\d{6})${direction}[0-9A-F]{16}\$', caseSensitive: false);
+    final pattern = RegExp('^$yearCode(\\d{6})$direction[0-9A-F]{16}\$', caseSensitive: false);
     for (final item in allCards) {
       final match = pattern.firstMatch((item['qsl_id'] ?? '').toString().toUpperCase());
       if (match != null) serial = max(serial, int.tryParse(match.group(1)!) ?? 0);
