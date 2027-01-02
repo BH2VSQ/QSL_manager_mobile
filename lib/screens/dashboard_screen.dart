@@ -71,7 +71,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       // Page entry never probes the server. Use the selected online/offline
       // data path; only pull-to-refresh explicitly retries connectivity.
       final loadedStats = await widget.controller.api.dashboard();
-      final loadedActivity = await widget.controller.api.recentActivity(limit: 8);
+      final loadedActivity = await widget.controller.api.recentActivity(limit: 10);
       if (mounted) {
         stats = loadedStats;
         activity = loadedActivity;
@@ -98,18 +98,19 @@ class _DashboardScreenState extends State<DashboardScreen> {
       case 'pending':
         return direction == 'TC' ? '待出库' : '待入库';
       case 'out_stock':
-        return '已发出';
+        return '已寄出';
       case 'in_stock':
         return '已收到';
       default:
-        return status.isEmpty ? '—' : status;
+        return status.isEmpty ? '-' : status;
     }
   }
 
-  String _dateText(dynamic value) {
-    final raw = value?.toString() ?? '';
-    if (raw.length == 8) return '${raw.substring(0, 4)}-${raw.substring(4, 6)}-${raw.substring(6, 8)}';
-    return raw.isEmpty ? '—' : raw;
+  String _dateText(Map<String, dynamic> item) {
+    final qsoDate = item['qso_date']?.toString() ?? '';
+    if (qsoDate.isNotEmpty) return qsoDate;
+    final createdAt = item['created_at']?.toString() ?? '';
+    return createdAt.length >= 10 ? createdAt.substring(0, 10) : '-';
   }
 
   @override
@@ -164,11 +165,22 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 else
                   ...activity.take(8).map((item) {
                     final direction = item['direction']?.toString().toUpperCase() == 'RC' ? 'RC' : 'TC';
-                    final callsign = item['station_callsign']?.toString().trim() ?? '';
+                    final callsigns = (item['station_callsigns'] ?? item['station_callsign'] ?? '')
+                        .toString()
+                        .split(',')
+                        .map((callsign) => callsign.trim().toUpperCase())
+                        .where((callsign) => callsign.isNotEmpty)
+                        .toSet()
+                        .toList()
+                      ..sort((left, right) => left.compareTo(right));
+                    final callsignText = callsigns.isEmpty ? '未知呼号' : callsigns.join(',');
                     final qslId = item['qsl_id']?.toString() ?? '';
                     final status = item['status']?.toString() ?? '';
-                    final mode = item['mode']?.toString() ?? '';
-                    final date = _dateText(item['qso_date']);
+                    final logCountValue = item['log_count'];
+                    final logCount = logCountValue is num
+                        ? logCountValue.toInt()
+                        : int.tryParse(logCountValue?.toString() ?? '') ?? 0;
+                    final date = _dateText(item);
                     return Padding(
                       padding: const EdgeInsets.only(bottom: 10),
                       child: Row(
@@ -189,12 +201,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  '${direction == 'RC' ? '收到' : '寄出'} ${callsign.isEmpty ? '未知呼号' : callsign} 的卡片',
+                                  '${direction == 'RC' ? '收到' : '寄出'}${callsignText}的卡片，共${logCount}条日志',
                                   style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700),
                                 ),
                                 const SizedBox(height: 3),
                                 Text(
-                                  'QSL ID: ${qslId.isEmpty ? '—' : qslId} | 日期: $date | 模式: ${mode.isEmpty ? '—' : mode} | 状态: ${_statusText(status, direction)}',
+                                  'QSL ID: ${qslId.isEmpty ? '-' : qslId} | 日期: $date | 状态: ${_statusText(status, direction)}',
                                   style: const TextStyle(fontSize: 8.5, color: AppPalette.textDim, height: 1.4),
                                 ),
                               ],

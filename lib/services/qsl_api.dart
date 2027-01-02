@@ -402,23 +402,55 @@ class QslApi {
       final links = await localDb.listRecords('qsl_log_link');
       final logs = await localDb.listRecords('logs');
       final logById = {for (final log in logs) (log['id'] ?? '').toString(): log};
-      final activity = cards.map((card) {
+      final activity = <Map<String, dynamic>>[];
+
+      for (final card in cards) {
         final qslId = card['qsl_id']?.toString() ?? '';
-        final linkedIds = links.where((link) => link['qsl_id']?.toString() == qslId)
-            .map((link) => (link['log_id'] ?? '').toString()).toList();
+        if (qslId.isEmpty) continue;
+
+        final linkedIds = links
+            .where((link) => link['qsl_id']?.toString() == qslId)
+            .map((link) => (link['log_id'] ?? '').toString())
+            .where((id) => id.isNotEmpty)
+            .toSet();
         if (linkedIds.isEmpty && card['log_ids'] is List) {
           linkedIds.addAll((card['log_ids'] as List).map((id) => id.toString()));
         }
-        final firstLog = linkedIds.isEmpty ? <String, dynamic>{} : (logById[linkedIds.first] ?? <String, dynamic>{});
-        return <String, dynamic>{
+
+        final linkedLogs = linkedIds
+            .map((id) => logById[id])
+            .whereType<Map<String, dynamic>>()
+            .toList(growable: false);
+        // Match the server query: cards without linked QSO logs are not
+        // included in the recent-activity list.
+        if (linkedLogs.isEmpty) continue;
+
+        final callsigns = linkedLogs
+            .map((log) => (log['station_callsign'] ?? '').toString().trim().toUpperCase())
+            .where((callsign) => callsign.isNotEmpty)
+            .toSet()
+            .toList()
+          ..sort((left, right) => left.compareTo(right));
+        final dates = linkedLogs
+            .map((log) => (log['qso_date'] ?? '').toString())
+            .where((date) => date.isNotEmpty)
+            .toList()
+          ..sort();
+
+        activity.add({
           ...card,
-          'station_callsign': firstLog['station_callsign'] ?? '',
-          'my_callsign': firstLog['my_callsign'] ?? '',
-          'qso_date': firstLog['qso_date'] ?? '',
-          'mode': firstLog['mode'] ?? '',
-        };
-      }).toList()
-        ..sort((a, b) => (b['updated_at'] ?? b['created_at'] ?? '').toString().compareTo((a['updated_at'] ?? a['created_at'] ?? '').toString()));
+          'qsl_id': qslId,
+          'station_callsigns': callsigns.join(','),
+          'log_count': linkedLogs.length,
+          'qso_date': dates.isEmpty ? '' : dates.last,
+        });
+      }
+
+      activity.sort((a, b) {
+        final createdAt = (b['created_at'] ?? '').toString().compareTo((a['created_at'] ?? '').toString());
+        if (createdAt != 0) return createdAt;
+        return (b['qsl_id'] ?? '').toString().compareTo((a['qsl_id'] ?? '').toString());
+      });
       return activity.take(limit).toList(growable: false);
     }
   }
