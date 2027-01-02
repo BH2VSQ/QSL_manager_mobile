@@ -747,6 +747,8 @@ class QslApi {
     required String direction,
     required String mode,
     int? year,
+    String initialStatus = 'pending',
+    String? processedAt,
     bool allowOfflineNumbering = false,
   }) async {
     if (!['RC', 'TC'].contains(direction)) throw const QslApiException('编号方向无效');
@@ -765,6 +767,8 @@ class QslApi {
         'direction': direction,
         'mode': mode,
         'year': allocationYear,
+        'initial_status': initialStatus,
+        if (initialStatus != 'pending' && processedAt != null) 'processed_at': processedAt,
         'enqueue_print': false,
       }));
       await syncNow();
@@ -777,7 +781,7 @@ class QslApi {
       if (!offlineAtStart) {
         throw QslApiException('服务器连接在编号分配过程中中断。为避免重复颁发编号，请确认服务器状态后重试。原始错误：$error');
       }
-      return _generateCardsOffline(logIds: logIds, direction: direction, mode: mode, year: allocationYear);
+      return _generateCardsOffline(logIds: logIds, direction: direction, mode: mode, year: allocationYear, initialStatus: initialStatus, processedAt: processedAt);
     }
   }
 
@@ -786,6 +790,8 @@ class QslApi {
     required String direction,
     required String mode,
     required int year,
+    String initialStatus = 'pending',
+    String? processedAt,
   }) async {
     if (logIds.isEmpty) throw const QslApiException('请选择要分配编号的日志');
     final logs = <Map<String, dynamic>>[];
@@ -826,6 +832,11 @@ class QslApi {
     }
 
     final now = DateTime.now().toUtc().toIso8601String();
+    final completedStatus = direction == 'TC' ? 'out_stock' : 'in_stock';
+    if (initialStatus != 'pending' && initialStatus != completedStatus) throw const QslApiException('补录状态与卡片方向不匹配');
+    final backfillAt = initialStatus == 'pending' ? null : (processedAt ?? '$year-12-31 08:00:00');
+    final backfillDate = backfillAt == null ? null : backfillAt.substring(0, 10).replaceAll('-', '');
+    final backfillCreatedAt = '$year-12-31 08:00:00';
     final generated = <Map<String, dynamic>>[];
     for (final group in groups) {
       serial++;
@@ -834,8 +845,9 @@ class QslApi {
       final card = <String, dynamic>{
         'qsl_id': qslId,
         'direction': direction,
-        'status': 'pending',
-        'created_at': now,
+        'status': initialStatus,
+        'processed_at': backfillAt,
+        'created_at': initialStatus == 'pending' ? now : backfillCreatedAt,
         'updated_at': now,
         'log_ids': group.map((log) => log['id']).toList(),
       };
@@ -848,7 +860,8 @@ class QslApi {
         final link = {'qsl_id': qslId, 'log_id': id};
         await localDb.putRecord('qsl_log_link', '$qslId:$id', link, queueSync: true, basePayload: const {}, syncPayload: link);
         final statusField = direction == 'TC' ? 'qsl_sent' : 'qsl_rcvd';
-        final updatedLog = <String, dynamic>{...log, statusField: 'Y', 'updated_at': now};
+        final dateField = direction == 'TC' ? 'qsl_sent_date' : 'qsl_rcvd_date';
+        final updatedLog = <String, dynamic>{...log, statusField: 'Y', if (backfillDate != null) dateField: backfillDate, 'updated_at': now};
         await localDb.putRecord('logs', id.toString(), updatedLog, queueSync: true, basePayload: log, syncPayload: updatedLog);
       }
       generated.add({'qsl_id': qslId, 'log_ids': assignedIds});

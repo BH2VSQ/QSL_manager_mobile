@@ -298,6 +298,9 @@ class _LogsScreenState extends State<LogsScreen> {
     final sameCallsign = fresh.every((e) => e.stationCallsign.trim().toUpperCase() == fresh.first.stationCallsign.trim().toUpperCase());
     String mode = fresh.length > 1 ? (sameCallsign ? 'single' : 'multi') : 'multi';
     int allocationYear = _defaultAllocationYear(fresh);
+    String initialStatus = 'pending';
+    DateTime processedAt = DateTime(allocationYear, 12, 31, 8);
+    String formatDateTime(DateTime value) => '${value.year.toString().padLeft(4, '0')}-${value.month.toString().padLeft(2, '0')}-${value.day.toString().padLeft(2, '0')} ${value.hour.toString().padLeft(2, '0')}:${value.minute.toString().padLeft(2, '0')}:00';
 
     final result = await showDialog<Map<String, Object>>(
       context: context,
@@ -334,10 +337,41 @@ class _LogsScreenState extends State<LogsScreen> {
                       for (var year = DateTime.now().year; year >= 2000; year--)
                         DropdownMenuItem(value: year, child: Text('$year 年')),
                     ],
-                    onChanged: (value) => setDialogState(() => allocationYear = value ?? DateTime.now().year),
+                    onChanged: (value) => setDialogState(() { allocationYear = value ?? DateTime.now().year; processedAt = DateTime(allocationYear, 12, 31, 8); }),
                   ),
                   const SizedBox(height: 6),
                   const Text('将使用所选年份的独立序号继续分配，卡号仍保留两位年份前缀。', style: TextStyle(fontSize: 9, color: AppPalette.textDim)),
+                  const SizedBox(height: 12),
+                  DropdownButtonFormField<String>(
+                    initialValue: initialStatus,
+                    decoration: InputDecoration(labelText: direction == 'TC' ? '补录发卡状态' : '补录收卡状态'),
+                    items: [
+                      DropdownMenuItem(value: 'pending', child: Text(direction == 'TC' ? '待出库' : '待入库')),
+                      DropdownMenuItem(value: direction == 'TC' ? 'out_stock' : 'in_stock', child: Text(direction == 'TC' ? '直接标记已出库' : '直接标记已入库')),
+                    ],
+                    onChanged: (value) => setDialogState(() => initialStatus = value ?? 'pending'),
+                  ),
+                  if (initialStatus != 'pending') ...[
+                    const SizedBox(height: 8),
+                    const Text('出/入库时间（默认所选年份 12 月 31 日 08:00:00）', style: TextStyle(fontSize: 9, color: AppPalette.textDim)),
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.calendar_month, size: 16),
+                      label: Text(formatDateTime(processedAt)),
+                      onPressed: () async {
+                        final pickedDate = await showDatePicker(
+                          context: dialogContext,
+                          initialDate: processedAt,
+                          firstDate: DateTime(2000),
+                          lastDate: DateTime(2099, 12, 31),
+                        );
+                        if (pickedDate == null || !dialogContext.mounted) return;
+                        final pickedTime = await showTimePicker(context: dialogContext, initialTime: TimeOfDay.fromDateTime(processedAt));
+                        if (pickedTime == null) return;
+                        setDialogState(() => processedAt = DateTime(pickedDate.year, pickedDate.month, pickedDate.day, pickedTime.hour, pickedTime.minute));
+                      },
+                    ),
+                    const Text('卡片创建时间固定为所选编号年份 12 月 31 日 08:00:00。', style: TextStyle(fontSize: 9, color: AppPalette.textDim)),
+                  ],
                   if (fresh.length > 1) ...[
                     const SizedBox(height: 10),
                     DropdownButtonFormField<String>(
@@ -363,7 +397,7 @@ class _LogsScreenState extends State<LogsScreen> {
               FilledButton(
                 onPressed: fresh.length > 1 && mode == 'single' && !sameCallsign
                     ? null
-                    : () => Navigator.pop(dialogContext, {'mode': mode, 'year': allocationYear}),
+                    : () => Navigator.pop(dialogContext, {'mode': mode, 'year': allocationYear, 'initialStatus': initialStatus, 'processedAt': formatDateTime(processedAt)}),
                 child: const Text('颁发编号'),
               ),
             ],
@@ -374,6 +408,8 @@ class _LogsScreenState extends State<LogsScreen> {
     if (result == null) return;
     final selectedMode = result['mode']?.toString() ?? 'multi';
     final selectedYear = int.tryParse(result['year']?.toString() ?? '') ?? DateTime.now().year;
+    final selectedStatus = result['initialStatus']?.toString() ?? 'pending';
+    final selectedProcessedAt = result['processedAt']?.toString();
 
     setState(() => generating = true);
     try {
@@ -382,6 +418,8 @@ class _LogsScreenState extends State<LogsScreen> {
         direction: direction,
         mode: selectedMode,
         year: selectedYear,
+        initialStatus: selectedStatus,
+        processedAt: selectedStatus == 'pending' ? null : selectedProcessedAt,
         allowOfflineNumbering: widget.controller.offlineQslNumberingEnabled,
       );
       final data = response['data'];
