@@ -113,7 +113,7 @@ class _LogsScreenState extends State<LogsScreen> {
       if (primaryCallsign.isNotEmpty && normalizedCallsigns.contains(primaryCallsign)) {
         myCallsign = primaryCallsign;
       } else if (normalizedCallsigns.length == 1) {
-        myCallsign = normalizedCallsign.single;
+        myCallsign = normalizedCallsigns.single;
       }
     } catch (_) {
       // A missing local callsign list should not block an EYEBALL log.
