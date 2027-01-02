@@ -7,7 +7,9 @@ import '../core/app_theme.dart';
 import '../services/github_update_service.dart';
 import '../widgets/console_widgets.dart';
 import 'address_book_screen.dart';
-import 'nfc_tag_screen.dart';
+import 'data_sync_screen.dart';
+import 'display_screen.dart';
+import 'nfc_settings_screen.dart';
 import 'settings_screen.dart';
 
 class MoreScreen extends StatefulWidget {
@@ -88,29 +90,39 @@ class _MoreScreenState extends State<MoreScreen> {
         _ControlTile(
           icon: Icons.settings_outlined,
           title: '设置',
-          detail: '服务器地址 / 连接诊断 / 显示模式 / NFC',
+          detail: '服务器地址 / API 连接诊断',
           onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => SettingsScreen(controller: widget.controller))),
         ),
-        if (widget.controller.nfcEnabled) ...[
-          const SizedBox(height: 8),
-          _ControlTile(
-            icon: Icons.nfc,
-            title: 'Tag 格式化',
-            detail: '清空已写入数据的 NFC 标签',
-            onTap: () => Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (_) => NfcTagScreen(
-                  mode: NfcTagMode.format,
-                  title: 'Tag 格式化',
-                  instruction: '将已写入数据的 Tag 贴至手机线圈处\n检测到标签后将自动清空',
-                  successMessage: '格式化完毕',
-                  password: widget.controller.nfcPassword,
-                ),
-              ),
-            ),
+        const SizedBox(height: 8),
+        _ControlTile(
+          icon: Icons.storage_outlined,
+          title: '数据与同步',
+          detail: '离线数据 / 同步队列 / 完整数据库备份与恢复',
+          onTap: () => Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => DataSyncScreen(controller: widget.controller)),
           ),
-        ],
+        ),
+        const SizedBox(height: 8),
+        _ControlTile(
+          icon: Icons.brightness_6_outlined,
+          title: '显示',
+          detail: '夜间模式 / 白天模式',
+          onTap: () => Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => DisplayScreen(controller: widget.controller)),
+          ),
+        ),
+        const SizedBox(height: 8),
+        _ControlTile(
+          icon: Icons.nfc,
+          title: 'NFC 设置',
+          detail: 'NFC 写入 / QSL 查询地址 / 标签密码 / 格式化',
+          onTap: () => Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => NfcSettingsScreen(controller: widget.controller)),
+          ),
+        ),
         const SizedBox(height: 8),
         _ControlTile(
           icon: Icons.system_update_outlined,
