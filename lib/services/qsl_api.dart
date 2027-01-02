@@ -459,6 +459,7 @@ class QslApi {
     int page = 1,
     int limit = 30,
     String myCallsign = '',
+    String myGrid = '',
     String stationCallsign = '',
     String mode = '',
     String band = '',
@@ -469,6 +470,7 @@ class QslApi {
         'page': page,
         'limit': limit,
         'my_callsign': myCallsign,
+        'my_gridsquare': myGrid,
         'station_callsign': stationCallsign,
         'mode': mode,
         'band': band,
@@ -494,6 +496,7 @@ class QslApi {
       var filtered = all.where((log) {
         if (myCallsign.isNotEmpty && !(log['my_callsign']?.toString().toUpperCase().contains(myCallsign.toUpperCase()) ?? false)) return false;
         if (stationCallsign.isNotEmpty && !(log['station_callsign']?.toString().toUpperCase().contains(stationCallsign.toUpperCase()) ?? false)) return false;
+        if (myGrid.isNotEmpty && !(log['my_gridsquare']?.toString().toUpperCase().contains(myGrid.toUpperCase()) ?? false)) return false;
         if (mode.isNotEmpty && mode != '全部模式' && log['mode']?.toString() != mode) return false;
         if (band.isNotEmpty && log['band']?.toString() != band) return false;
         return true;
@@ -615,6 +618,20 @@ class QslApi {
     } catch (error) {
       if (!_canUseOffline(error)) rethrow;
       await localDb.putRecord('logs', id.toString(), merged, queueSync: true, basePayload: basePayload, syncPayload: syncPayload);
+    }
+  }
+
+  Future<void> deleteLog(int id) async {
+    try {
+      await _request('DELETE', '/logs/$id');
+      await localDb.deleteRecord('logs', id.toString());
+      final links = await localDb.listRecords('qsl_log_link');
+      for (final link in links.where((item) => (item['log_id'] ?? '').toString() == id.toString())) {
+        await localDb.deleteCardLogLink((link['qsl_id'] ?? '').toString(), id);
+      }
+    } catch (error) {
+      if (!_canUseOffline(error)) rethrow;
+      await localDb.deleteRecord('logs', id.toString(), queueSync: true);
     }
   }
 

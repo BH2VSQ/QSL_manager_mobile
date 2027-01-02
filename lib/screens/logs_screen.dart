@@ -94,6 +94,14 @@ class _LogsScreenState extends State<LogsScreen> {
     final rstSent = TextEditingController(text: '59');
     final rstRcvd = TextEditingController(text: '59');
     final comment = TextEditingController();
+    final extra = <String, TextEditingController>{
+      for (final field in const [
+        'time_off', 'freq_rx', 'band_rx', 'submode', 'tx_pwr',
+        'my_gridsquare', 'gridsquare', 'notes', 'sat_name', 'sat_mode',
+        'prop_mode', 'repeater_callsign', 'repeater_location',
+        'uplink_freq', 'downlink_freq',
+      ]) field: TextEditingController(),
+    };
     final formKey = GlobalKey<FormState>();
 
     Map<String, dynamic>? payload;
@@ -147,6 +155,41 @@ class _LogsScreenState extends State<LogsScreen> {
                       Expanded(child: TextFormField(controller: rstRcvd, decoration: const InputDecoration(labelText: 'RST 收'))),
                     ]),
                     TextFormField(controller: comment, decoration: const InputDecoration(labelText: '备注'), minLines: 1, maxLines: 3),
+                    const SizedBox(height: 8),
+                    const Align(alignment: Alignment.centerLeft, child: Text('扩展 ADIF 字段', style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700))),
+                    TextFormField(controller: extra['time_off'], keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '结束时间 UTC (TIME_OFF)')),
+                    Row(children: [
+                      Expanded(child: TextFormField(controller: extra['freq_rx'], keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: '接收频率 MHz'))),
+                      const SizedBox(width: 8),
+                      Expanded(child: TextFormField(controller: extra['band_rx'], decoration: const InputDecoration(labelText: '接收波段'))),
+                    ]),
+                    Row(children: [
+                      Expanded(child: TextFormField(controller: extra['submode'], decoration: const InputDecoration(labelText: '子模式'))),
+                      const SizedBox(width: 8),
+                      Expanded(child: TextFormField(controller: extra['tx_pwr'], keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: '发射功率 W'))),
+                    ]),
+                    Row(children: [
+                      Expanded(child: TextFormField(controller: extra['my_gridsquare'], textCapitalization: TextCapitalization.characters, decoration: const InputDecoration(labelText: '我方网格'))),
+                      const SizedBox(width: 8),
+                      Expanded(child: TextFormField(controller: extra['gridsquare'], textCapitalization: TextCapitalization.characters, decoration: const InputDecoration(labelText: '对方网格'))),
+                    ]),
+                    TextFormField(controller: extra['notes'], decoration: const InputDecoration(labelText: '附加笔记 (NOTES)'), minLines: 1, maxLines: 2),
+                    Row(children: [
+                      Expanded(child: TextFormField(controller: extra['sat_name'], decoration: const InputDecoration(labelText: '卫星名称'))),
+                      const SizedBox(width: 8),
+                      Expanded(child: TextFormField(controller: extra['sat_mode'], decoration: const InputDecoration(labelText: '卫星模式'))),
+                    ]),
+                    TextFormField(controller: extra['prop_mode'], decoration: const InputDecoration(labelText: '传播方式 (PROP_MODE)')),
+                    Row(children: [
+                      Expanded(child: TextFormField(controller: extra['repeater_callsign'], decoration: const InputDecoration(labelText: '中继呼号'))),
+                      const SizedBox(width: 8),
+                      Expanded(child: TextFormField(controller: extra['repeater_location'], decoration: const InputDecoration(labelText: '中继位置'))),
+                    ]),
+                    Row(children: [
+                      Expanded(child: TextFormField(controller: extra['uplink_freq'], keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: '上行频率 MHz'))),
+                      const SizedBox(width: 8),
+                      Expanded(child: TextFormField(controller: extra['downlink_freq'], keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: '下行频率 MHz'))),
+                    ]),
                     const SizedBox(height: 5),
                     const Align(alignment: Alignment.centerLeft, child: Text('日期和时间按 UTC 保存。', style: TextStyle(fontSize: 8, color: AppPalette.textDim))),
                   ],
@@ -173,6 +216,21 @@ class _LogsScreenState extends State<LogsScreen> {
                   'rst_sent': rstSent.text.trim(),
                   'rst_rcvd': rstRcvd.text.trim(),
                   'comment': comment.text.trim(),
+                  'time_off': extra['time_off']!.text.trim(),
+                  'freq_rx': ?double.tryParse(extra['freq_rx']!.text.trim()),
+                  'band_rx': extra['band_rx']!.text.trim().toUpperCase(),
+                  'submode': extra['submode']!.text.trim().toUpperCase(),
+                  'tx_pwr': ?double.tryParse(extra['tx_pwr']!.text.trim()),
+                  'my_gridsquare': extra['my_gridsquare']!.text.trim().toUpperCase(),
+                  'gridsquare': extra['gridsquare']!.text.trim().toUpperCase(),
+                  'notes': extra['notes']!.text.trim(),
+                  'sat_name': extra['sat_name']!.text.trim(),
+                  'sat_mode': extra['sat_mode']!.text.trim(),
+                  'prop_mode': extra['prop_mode']!.text.trim(),
+                  'repeater_callsign': extra['repeater_callsign']!.text.trim().toUpperCase(),
+                  'repeater_location': extra['repeater_location']!.text.trim(),
+                  'uplink_freq': ?double.tryParse(extra['uplink_freq']!.text.trim()),
+                  'downlink_freq': ?double.tryParse(extra['downlink_freq']!.text.trim()),
                   'qsl_sent': 'N',
                   'qsl_rcvd': 'N',
                 });
@@ -202,6 +260,9 @@ class _LogsScreenState extends State<LogsScreen> {
       rstSent.dispose();
       rstRcvd.dispose();
       comment.dispose();
+      for (final controller in extra.values) {
+        controller.dispose();
+      }
     }
   }
 
@@ -244,6 +305,29 @@ class _LogsScreenState extends State<LogsScreen> {
     });
   }
 
+  Future<void> _deleteLog(QsoLog log) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('删除日志'),
+        content: Text('确定删除 ${log.stationCallsign} 的 QSO 日志 #${log.id} 吗？此操作会同步删除服务端记录。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('删除')),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await widget.controller.api.deleteLog(log.id);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('日志已删除；离线删除将在联网后同步')));
+      await _load();
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('删除失败：$e')));
+    }
+  }
+
   Future<void> _openDetail(QsoLog log) async {
     await Navigator.push(
       context,
@@ -260,6 +344,19 @@ class _LogsScreenState extends State<LogsScreen> {
     if (selected.isEmpty) return;
 
     final direction = initialDirection;
+    final operation = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(direction == 'TC' ? '发卡方式' : '收卡方式'),
+        content: const Text('请选择本次操作类型。正常出入库按当前时间和最新编号年份处理；补录允许指定历史年份及历史状态。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('取消')),
+          OutlinedButton(onPressed: () => Navigator.pop(dialogContext, 'backfill'), child: const Text('补录卡片')),
+          FilledButton(onPressed: () => Navigator.pop(dialogContext, 'normal'), child: const Text('正常出入库')),
+        ],
+      ),
+    );
+    if (operation == null || !mounted) return;
     final fresh = selected.where((log) => !_hasCardInDirection(log, direction)).toList(growable: false);
     final existing = selected.where((log) => _hasCardInDirection(log, direction)).toList(growable: false);
 
@@ -270,7 +367,7 @@ class _LogsScreenState extends State<LogsScreen> {
 
     // The rest get a freshly issued number.
     if (fresh.isNotEmpty) {
-      await _generateNewCards(fresh, direction);
+      await _generateNewCards(fresh, direction, backfill: operation == 'backfill');
     }
   }
 
@@ -294,12 +391,13 @@ class _LogsScreenState extends State<LogsScreen> {
     return years.length == 1 ? years.first : DateTime.now().year;
   }
 
-  Future<void> _generateNewCards(List<QsoLog> fresh, String direction) async {
+  Future<void> _generateNewCards(List<QsoLog> fresh, String direction, {required bool backfill}) async {
     final sameCallsign = fresh.every((e) => e.stationCallsign.trim().toUpperCase() == fresh.first.stationCallsign.trim().toUpperCase());
     String mode = fresh.length > 1 ? (sameCallsign ? 'single' : 'multi') : 'multi';
     int allocationYear = _defaultAllocationYear(fresh);
-    String initialStatus = 'pending';
-    DateTime processedAt = DateTime(allocationYear, 12, 31, 8);
+    String initialStatus = backfill ? 'pending' : (direction == 'TC' ? 'out_stock' : 'in_stock');
+    DateTime processedAt = DateTime.now().toUtc();
+    if (!backfill) allocationYear = DateTime.now().year;
     String formatDateTime(DateTime value) => '${value.year.toString().padLeft(4, '0')}-${value.month.toString().padLeft(2, '0')}-${value.day.toString().padLeft(2, '0')} ${value.hour.toString().padLeft(2, '0')}:${value.minute.toString().padLeft(2, '0')}:00';
 
     final result = await showDialog<Map<String, Object>>(
@@ -330,7 +428,7 @@ class _LogsScreenState extends State<LogsScreen> {
                     ]),
                   ),
                   const SizedBox(height: 10),
-                  DropdownButtonFormField<int>(
+                  if (backfill) DropdownButtonFormField<int>(
                     initialValue: allocationYear,
                     decoration: const InputDecoration(labelText: '编号年份'),
                     items: [
@@ -339,10 +437,10 @@ class _LogsScreenState extends State<LogsScreen> {
                     ],
                     onChanged: (value) => setDialogState(() { allocationYear = value ?? DateTime.now().year; processedAt = DateTime(allocationYear, 12, 31, 8); }),
                   ),
-                  const SizedBox(height: 6),
-                  const Text('将使用所选年份的独立序号继续分配，卡号仍保留两位年份前缀。', style: TextStyle(fontSize: 9, color: AppPalette.textDim)),
-                  const SizedBox(height: 12),
-                  DropdownButtonFormField<String>(
+                  if (backfill) const SizedBox(height: 6),
+                  if (backfill) const Text('将使用所选年份的独立序号继续分配，卡号仍保留两位年份前缀。', style: TextStyle(fontSize: 9, color: AppPalette.textDim)),
+                  if (backfill) const SizedBox(height: 12),
+                  if (backfill) DropdownButtonFormField<String>(
                     initialValue: initialStatus,
                     decoration: InputDecoration(labelText: direction == 'TC' ? '补录发卡状态' : '补录收卡状态'),
                     items: [
@@ -351,7 +449,8 @@ class _LogsScreenState extends State<LogsScreen> {
                     ],
                     onChanged: (value) => setDialogState(() => initialStatus = value ?? 'pending'),
                   ),
-                  if (initialStatus != 'pending') ...[
+                  if (!backfill) Text('将按当前 UTC 时间 ${formatDateTime(processedAt)} 直接${direction == 'TC' ? '出库' : '入库'}。', style: const TextStyle(fontSize: 9, color: AppPalette.textDim)),
+                  if (backfill && initialStatus != 'pending') ...[
                     const SizedBox(height: 8),
                     const Text('出/入库时间（默认所选年份 12 月 31 日 08:00:00）', style: TextStyle(fontSize: 9, color: AppPalette.textDim)),
                     OutlinedButton.icon(
@@ -398,7 +497,7 @@ class _LogsScreenState extends State<LogsScreen> {
                 onPressed: fresh.length > 1 && mode == 'single' && !sameCallsign
                     ? null
                     : () => Navigator.pop(dialogContext, {'mode': mode, 'year': allocationYear, 'initialStatus': initialStatus, 'processedAt': formatDateTime(processedAt)}),
-                child: const Text('颁发编号'),
+                child: Text(backfill ? '补录并颁发编号' : '确认出入库并颁发编号'),
               ),
             ],
           );
@@ -407,7 +506,7 @@ class _LogsScreenState extends State<LogsScreen> {
     );
     if (result == null) return;
     final selectedMode = result['mode']?.toString() ?? 'multi';
-    final selectedYear = int.tryParse(result['year']?.toString() ?? '') ?? DateTime.now().year;
+    final selectedYear = backfill ? (int.tryParse(result['year']?.toString() ?? '') ?? DateTime.now().year) : DateTime.now().year;
     final selectedStatus = result['initialStatus']?.toString() ?? 'pending';
     final selectedProcessedAt = result['processedAt']?.toString();
 
@@ -419,7 +518,7 @@ class _LogsScreenState extends State<LogsScreen> {
         mode: selectedMode,
         year: selectedYear,
         initialStatus: selectedStatus,
-        processedAt: selectedStatus == 'pending' ? null : selectedProcessedAt,
+        processedAt: selectedStatus == 'pending' ? null : (backfill ? selectedProcessedAt : formatDateTime(DateTime.now().toUtc())),
         allowOfflineNumbering: widget.controller.offlineQslNumberingEnabled,
       );
       final data = response['data'];
@@ -834,6 +933,7 @@ class _LogsScreenState extends State<LogsScreen> {
                               selected: selectedIds.contains(log.id),
                               onSelected: () => _toggleSelected(log),
                               onOpen: () => _openDetail(log),
+                              onDelete: () => _deleteLog(log),
                             );
                           },
                         ),
@@ -859,12 +959,13 @@ class _LogsScreenState extends State<LogsScreen> {
 }
 
 class _LogCard extends StatelessWidget {
-  const _LogCard({required this.log, required this.selected, required this.onSelected, required this.onOpen});
+  const _LogCard({required this.log, required this.selected, required this.onSelected, required this.onOpen, required this.onDelete});
 
   final QsoLog log;
   final bool selected;
   final VoidCallback onSelected;
   final VoidCallback onOpen;
+  final VoidCallback onDelete;
 
   @override
   Widget build(BuildContext context) {
@@ -914,6 +1015,12 @@ class _LogCard extends StatelessWidget {
                   const SizedBox(height: 6),
                   _QslState(label: '收', ok: log.qslRcvd.toUpperCase() == 'Y', accent: AppPalette.pink),
                 ]),
+              ),
+              IconButton(
+                tooltip: '删除日志',
+                visualDensity: VisualDensity.compact,
+                onPressed: onDelete,
+                icon: const Icon(Icons.delete_outline, size: 18, color: AppPalette.pink),
               ),
             ],
           ),
