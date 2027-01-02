@@ -5,6 +5,7 @@ import '../core/app_controller.dart';
 import '../core/app_theme.dart';
 import '../models/models.dart';
 import '../widgets/console_widgets.dart';
+import '../utils/utc_time.dart';
 import 'log_detail_screen.dart';
 
 class LogsScreen extends StatefulWidget {
@@ -63,13 +64,13 @@ class _LogsScreenState extends State<LogsScreen> {
             ListTile(
               leading: const Icon(Icons.edit_note_outlined),
               title: const Text('手动输入'),
-              subtitle: const Text('对方呼号 / 日期时间 / 类型 / 我方网格 / 备注'),
+              
               onTap: () => Navigator.pop(dialogContext, 'manual'),
             ),
             ListTile(
               leading: const Icon(Icons.file_upload_outlined),
               title: const Text('导入 ADI 文件'),
-              subtitle: const Text('支持 .adi / .adif'),
+              
               onTap: () => Navigator.pop(dialogContext, 'adif'),
             ),
           ],
@@ -126,7 +127,7 @@ class _LogsScreenState extends State<LogsScreen> {
           var eyeballType = 'EYEBALL';
           return StatefulBuilder(
             builder: (dialogContext, setDialogState) => AlertDialog(
-              title: const Text('手动添加 EYEBALL 日志'),
+              
               content: SizedBox(
                 width: 440,
                 child: Form(
@@ -142,6 +143,7 @@ class _LogsScreenState extends State<LogsScreen> {
                           decoration: const InputDecoration(labelText: '对方呼号 *'),
                           validator: (value) => (value == null || value.trim().isEmpty) ? '请输入对方呼号' : null,
                         ),
+                        const SizedBox(height: 12),
                         Row(
                           children: [
                             Expanded(
@@ -168,20 +170,17 @@ class _LogsScreenState extends State<LogsScreen> {
                               child: TextFormField(
                                 controller: timeText,
                                 keyboardType: TextInputType.number,
-                                decoration: const InputDecoration(labelText: '时间 UTC (HHmm) *'),
+                                decoration: const InputDecoration(labelText: '时间 UTC *'),
                                 validator: (value) {
                                   final text = value?.trim() ?? '';
                                   if (!RegExp(r'^\d{4}(\d{2})?$').hasMatch(text)) return '时间格式错误';
-                                  final normalized = text.padRight(6, '0');
-                                  final hour = int.parse(normalized.substring(0, 2));
-                                  final minute = int.parse(normalized.substring(2, 4));
-                                  final second = int.parse(normalized.substring(4, 6));
-                                  return hour > 23 || minute > 59 || second > 59 ? '时间超出范围' : null;
+                                  return isValidUtcTime(text) ? null : '时间超出范围';
                                 },
                               ),
                             ),
                           ],
                         ),
+                        const SizedBox(height: 12),
                         DropdownButtonFormField<String>(
                           initialValue: eyeballType,
                           decoration: const InputDecoration(labelText: 'EYEBALL 类型 *'),
@@ -193,21 +192,18 @@ class _LogsScreenState extends State<LogsScreen> {
                           ],
                           onChanged: (value) => setDialogState(() => eyeballType = value ?? 'EYEBALL'),
                         ),
+                        const SizedBox(height: 12),
                         TextFormField(
                           controller: myGrid,
                           textCapitalization: TextCapitalization.characters,
                           decoration: const InputDecoration(labelText: '我方网格 (MY_GRIDSQUARE)'),
                         ),
+                        const SizedBox(height: 12),
                         TextFormField(
                           controller: comment,
                           decoration: const InputDecoration(labelText: '备注 (COMMENT)'),
                           minLines: 2,
                           maxLines: 4,
-                        ),
-                        const SizedBox(height: 5),
-                        const Align(
-                          alignment: Alignment.centerLeft,
-                          child: Text('日期和时间按 UTC 保存；我方呼号按网页端规则自动填入。', style: TextStyle(fontSize: 8, color: AppPalette.textDim)),
                         ),
                       ],
                     ),
@@ -223,7 +219,7 @@ class _LogsScreenState extends State<LogsScreen> {
                       'my_callsign': myCallsign.isNotEmpty ? myCallsign : null,
                       'station_callsign': stationCallsign.text.trim().toUpperCase(),
                       'qso_date': dateText.text.trim(),
-                      'time_on': timeText.text.trim(),
+                      'time_on': normalizeUtcTime(timeText.text),
                       'mode': 'EYEBALL',
                       'submode': eyeballType,
                       'band': 'N/A',
@@ -863,7 +859,7 @@ class _LogsScreenState extends State<LogsScreen> {
 
   String _logTime(String value) {
     if (value.isEmpty) return '—';
-    final normalized = value.padLeft(6, '0');
+    final normalized = normalizeUtcTime(value).padLeft(6, '0');
     if (normalized.length == 6) return '${normalized.substring(0, 2)}:${normalized.substring(2, 4)}:${normalized.substring(4, 6)}';
     return value;
   }
@@ -1084,7 +1080,7 @@ class _LogCard extends StatelessWidget {
 
   static String _formatTime(String value) {
     if (value.isEmpty) return '—';
-    final normalized = value.padLeft(6, '0');
+    final normalized = normalizeUtcTime(value).padLeft(6, '0');
     if (normalized.length == 6) return '${normalized.substring(0, 2)}:${normalized.substring(2, 4)}:${normalized.substring(4, 6)}';
     return value;
   }

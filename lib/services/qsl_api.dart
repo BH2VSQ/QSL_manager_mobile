@@ -9,6 +9,7 @@ import '../models/address_entry.dart';
 import '../models/models.dart';
 import '../utils/qsl_qr_parser.dart';
 import 'local_database.dart';
+import '../utils/utc_time.dart';
 
 String normalizeApiBaseUrl(String input) {
   var value = input.trim();
@@ -556,6 +557,7 @@ class QslApi {
     final now = DateTime.now().toUtc().toIso8601String();
     final normalized = <String, dynamic>{
       ...payload,
+      if (payload['time_on'] != null) 'time_on': normalizeUtcTime(payload['time_on'].toString()),
       'qsl_sent': payload['qsl_sent'] ?? 'N',
       'qsl_rcvd': payload['qsl_rcvd'] ?? 'N',
       'created_at': payload['created_at'] ?? now,
@@ -599,11 +601,15 @@ class QslApi {
   Future<void> updateLog(int id, Map<String, dynamic> payload) async {
     final old = await localDb.getRecord('logs', id.toString()) ?? <String, dynamic>{'id': id};
     final updatedAt = DateTime.now().toUtc().toIso8601String();
-    final merged = <String, dynamic>{...old, ...payload, 'id': id, 'updated_at': updatedAt};
-    final syncPayload = <String, dynamic>{...payload, 'id': id, 'updated_at': updatedAt};
+    final normalizedPayload = <String, dynamic>{
+      ...payload,
+      if (payload['time_on'] != null) 'time_on': normalizeUtcTime(payload['time_on'].toString()),
+    };
+    final merged = <String, dynamic>{...old, ...normalizedPayload, 'id': id, 'updated_at': updatedAt};
+    final syncPayload = <String, dynamic>{...normalizedPayload, 'id': id, 'updated_at': updatedAt};
     final basePayload = <String, dynamic>{for (final key in syncPayload.keys) if (old.containsKey(key)) key: old[key]};
     try {
-      await _request('PUT', '/logs/$id', body: payload);
+      await _request('PUT', '/logs/$id', body: normalizedPayload);
       try {
         final authoritative = _map(_data(await _request('GET', '/logs/$id')));
         await localDb.putRecord('logs', id.toString(), authoritative);
