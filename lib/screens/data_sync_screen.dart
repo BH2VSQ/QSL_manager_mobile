@@ -137,6 +137,7 @@ class _DataSyncScreenState extends State<DataSyncScreen> {
                     '本地缓存：QSO ${widget.controller.localCacheCounts['logs'] ?? 0} 条 · '
                     'QSL ${widget.controller.localCacheCounts['qsl_cards'] ?? 0} 张 · '
                     '关联 ${widget.controller.localCacheCounts['qsl_log_link'] ?? 0} 条 · '
+                    '记事 ${widget.controller.localCacheCounts['notes'] ?? 0} 条 · '
                     '地址 ${widget.controller.localCacheCounts['addresses'] ?? 0} 条',
                     style: const TextStyle(fontSize: 8, color: AppPalette.textDim, height: 1.5),
                   ),

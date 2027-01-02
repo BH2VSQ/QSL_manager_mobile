@@ -10,6 +10,7 @@ import 'address_book_screen.dart';
 import 'data_sync_screen.dart';
 import 'display_screen.dart';
 import 'nfc_settings_screen.dart';
+import 'notebook_screen.dart';
 import 'settings_screen.dart';
 
 class MoreScreen extends StatefulWidget {
@@ -85,6 +86,13 @@ class _MoreScreenState extends State<MoreScreen> {
           title: '地址簿',
           detail: '台站资料 / 默认寄件信息',
           onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => AddressBookScreen(controller: widget.controller))),
+        ),
+        const SizedBox(height: 8),
+        _ControlTile(
+          icon: Icons.note_alt_outlined,
+          title: '记事本',
+          detail: '临时通联记录 / 创建与修改时间',
+          onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => NotebookScreen(controller: widget.controller))),
         ),
         const SizedBox(height: 8),
         _ControlTile(

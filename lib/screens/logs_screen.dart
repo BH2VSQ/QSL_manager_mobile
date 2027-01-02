@@ -63,7 +63,7 @@ class _LogsScreenState extends State<LogsScreen> {
             ListTile(
               leading: const Icon(Icons.edit_note_outlined),
               title: const Text('手动输入'),
-              subtitle: const Text('录入一条 QSO 记录'),
+              subtitle: const Text('对方呼号 / 日期时间 / 类型 / 我方网格 / 备注'),
               onTap: () => Navigator.pop(dialogContext, 'manual'),
             ),
             ListTile(
@@ -84,202 +84,183 @@ class _LogsScreenState extends State<LogsScreen> {
 
   Future<void> _addManualLog() async {
     final now = DateTime.now().toUtc();
-    final myCallsign = TextEditingController();
+    final dateText = TextEditingController(
+      text: '${now.year.toString().padLeft(4, '0')}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}',
+    );
+    final timeText = TextEditingController(
+      text: '${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}',
+    );
     final stationCallsign = TextEditingController();
-    final qsoDate = TextEditingController(text: '${now.year.toString().padLeft(4, '0')}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}');
-    final timeOn = TextEditingController(text: '${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}${now.second.toString().padLeft(2, '0')}');
-    final frequency = TextEditingController();
-    final band = TextEditingController();
-    final mode = TextEditingController(text: 'SSB');
-    final rstSent = TextEditingController(text: '59');
-    final rstRcvd = TextEditingController(text: '59');
+    final myGrid = TextEditingController();
     final comment = TextEditingController();
-    final extra = <String, TextEditingController>{
-      for (final field in const [
-        'time_off', 'freq_rx', 'band_rx', 'submode', 'tx_pwr',
-        'my_gridsquare', 'gridsquare', 'notes', 'sat_name', 'sat_mode',
-        'prop_mode', 'repeater_callsign', 'repeater_location',
-        'uplink_freq', 'downlink_freq',
-      ]) field: TextEditingController(),
-    };
     final formKey = GlobalKey<FormState>();
 
-    Map<String, dynamic>? payload;
+    // Match the website editor: use the configured primary callsign when it
+    // belongs to the callsign list, otherwise use the sole saved callsign.
+    var myCallsign = '';
     try {
-      payload = await showDialog<Map<String, dynamic>>(
+      final savedCallsigns = await widget.controller.api.callsigns();
+      String primaryCallsign = '';
+      if (widget.controller.online) {
+        try {
+          final config = await widget.controller.api.config();
+          primaryCallsign = (config['primary_callsign'] ?? '').toString().trim().toUpperCase();
+        } catch (_) {
+          // The cached callsign list is still useful while the server is offline.
+        }
+      }
+      final normalizedCallsigns = savedCallsigns.map((value) => value.trim().toUpperCase()).where((value) => value.isNotEmpty).toList();
+      if (primaryCallsign.isNotEmpty && normalizedCallsigns.contains(primaryCallsign)) {
+        myCallsign = primaryCallsign;
+      } else if (normalizedCallsigns.length == 1) {
+        myCallsign = normalizedCallsign.single;
+      }
+    } catch (_) {
+      // A missing local callsign list should not block an EYEBALL log.
+    }
+
+    try {
+      final payload = await showDialog<Map<String, dynamic>>(
         context: context,
-        builder: (dialogContext) => AlertDialog(
-          title: const Text('手动添加 QSO'),
-          content: SizedBox(
-            width: 440,
-            child: Form(
-              key: formKey,
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    TextFormField(controller: myCallsign, textCapitalization: TextCapitalization.characters, decoration: const InputDecoration(labelText: '我方呼号 *'), validator: (v) => (v == null || v.trim().isEmpty) ? '请输入我方呼号' : null),
-                    TextFormField(controller: stationCallsign, textCapitalization: TextCapitalization.characters, decoration: const InputDecoration(labelText: '对方呼号 *'), validator: (v) => (v == null || v.trim().isEmpty) ? '请输入对方呼号' : null),
-                    Row(children: [
-                      Expanded(child: TextFormField(controller: qsoDate, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '日期 UTC (YYYYMMDD) *'), validator: (v) {
-                        final value = v?.trim() ?? '';
-                        if (!RegExp(r'^\d{8}$').hasMatch(value)) return '日期格式错误';
-                        final parsed = DateTime.tryParse('${value.substring(0, 4)}-${value.substring(4, 6)}-${value.substring(6, 8)}');
-                        if (parsed == null || parsed.year.toString().padLeft(4, '0') != value.substring(0, 4) ||
-                            parsed.month.toString().padLeft(2, '0') != value.substring(4, 6) ||
-                            parsed.day.toString().padLeft(2, '0') != value.substring(6, 8)) {
-                          return '日期无效';
-                        }
-                        return null;
-                      })),
-                      const SizedBox(width: 8),
-                      Expanded(child: TextFormField(controller: timeOn, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '时间 UTC (HHMMSS) *'), validator: (v) {
-                        final value = v?.trim() ?? '';
-                        if (!RegExp(r'^\d{4}(\d{2})?$').hasMatch(value)) return '时间格式错误';
-                        final normalized = value.padRight(6, '0');
-                        final hour = int.parse(normalized.substring(0, 2));
-                        final minute = int.parse(normalized.substring(2, 4));
-                        final second = int.parse(normalized.substring(4, 6));
-                        return hour > 23 || minute > 59 || second > 59 ? '时间超出范围' : null;
-                      })),
-                    ]),
-                    Row(children: [
-                      Expanded(child: TextFormField(controller: frequency, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: '频率 MHz'))),
-                      const SizedBox(width: 8),
-                      Expanded(child: TextFormField(controller: band, decoration: const InputDecoration(labelText: '波段'))),
-                    ]),
-                    TextFormField(controller: mode, textCapitalization: TextCapitalization.characters, decoration: const InputDecoration(labelText: '模式 *'), validator: (v) => (v == null || v.trim().isEmpty) ? '请输入模式' : null),
-                    Row(children: [
-                      Expanded(child: TextFormField(controller: rstSent, decoration: const InputDecoration(labelText: 'RST 发'))),
-                      const SizedBox(width: 8),
-                      Expanded(child: TextFormField(controller: rstRcvd, decoration: const InputDecoration(labelText: 'RST 收'))),
-                    ]),
-                    TextFormField(controller: comment, decoration: const InputDecoration(labelText: '备注'), minLines: 1, maxLines: 3),
-                    const SizedBox(height: 8),
-                    const Align(alignment: Alignment.centerLeft, child: Text('扩展 ADIF 字段', style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700))),
-                    TextFormField(controller: extra['time_off'], keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '结束时间 UTC (TIME_OFF)')),
-                    Row(children: [
-                      Expanded(child: TextFormField(controller: extra['freq_rx'], keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: '接收频率 MHz'))),
-                      const SizedBox(width: 8),
-                      Expanded(child: TextFormField(controller: extra['band_rx'], decoration: const InputDecoration(labelText: '接收波段'))),
-                    ]),
-                    Row(children: [
-                      Expanded(child: TextFormField(controller: extra['submode'], decoration: const InputDecoration(labelText: '子模式'))),
-                      const SizedBox(width: 8),
-                      Expanded(child: TextFormField(controller: extra['tx_pwr'], keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: '发射功率 W'))),
-                    ]),
-                    Row(children: [
-                      Expanded(child: TextFormField(controller: extra['my_gridsquare'], textCapitalization: TextCapitalization.characters, decoration: const InputDecoration(labelText: '我方网格'))),
-                      const SizedBox(width: 8),
-                      Expanded(child: TextFormField(controller: extra['gridsquare'], textCapitalization: TextCapitalization.characters, decoration: const InputDecoration(labelText: '对方网格'))),
-                    ]),
-                    TextFormField(controller: extra['notes'], decoration: const InputDecoration(labelText: '附加笔记 (NOTES)'), minLines: 1, maxLines: 2),
-                    Row(children: [
-                      Expanded(child: TextFormField(controller: extra['sat_name'], decoration: const InputDecoration(labelText: '卫星名称'))),
-                      const SizedBox(width: 8),
-                      Expanded(child: TextFormField(controller: extra['sat_mode'], decoration: const InputDecoration(labelText: '卫星模式'))),
-                    ]),
-                    TextFormField(controller: extra['prop_mode'], decoration: const InputDecoration(labelText: '传播方式 (PROP_MODE)')),
-                    Row(children: [
-                      Expanded(child: TextFormField(controller: extra['repeater_callsign'], decoration: const InputDecoration(labelText: '中继呼号'))),
-                      const SizedBox(width: 8),
-                      Expanded(child: TextFormField(controller: extra['repeater_location'], decoration: const InputDecoration(labelText: '中继位置'))),
-                    ]),
-                    Row(children: [
-                      Expanded(child: TextFormField(controller: extra['uplink_freq'], keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: '上行频率 MHz'))),
-                      const SizedBox(width: 8),
-                      Expanded(child: TextFormField(controller: extra['downlink_freq'], keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: '下行频率 MHz'))),
-                    ]),
-                    const SizedBox(height: 5),
-                    const Align(alignment: Alignment.centerLeft, child: Text('日期和时间按 UTC 保存。', style: TextStyle(fontSize: 8, color: AppPalette.textDim))),
-                  ],
+        builder: (dialogContext) {
+          var eyeballType = 'EYEBALL';
+          return StatefulBuilder(
+            builder: (dialogContext, setDialogState) => AlertDialog(
+              title: const Text('手动添加 EYEBALL 日志'),
+              content: SizedBox(
+                width: 440,
+                child: Form(
+                  key: formKey,
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        TextFormField(
+                          controller: stationCallsign,
+                          autofocus: true,
+                          textCapitalization: TextCapitalization.characters,
+                          decoration: const InputDecoration(labelText: '对方呼号 *'),
+                          validator: (value) => (value == null || value.trim().isEmpty) ? '请输入对方呼号' : null,
+                        ),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextFormField(
+                                controller: dateText,
+                                keyboardType: TextInputType.number,
+                                decoration: const InputDecoration(labelText: '日期 UTC (YYYYMMDD) *'),
+                                validator: (value) {
+                                  final text = value?.trim() ?? '';
+                                  if (!RegExp(r'^\d{8}$').hasMatch(text)) return '日期格式错误';
+                                  final parsed = DateTime.tryParse('${text.substring(0, 4)}-${text.substring(4, 6)}-${text.substring(6, 8)}');
+                                  if (parsed == null ||
+                                      parsed.year.toString().padLeft(4, '0') != text.substring(0, 4) ||
+                                      parsed.month.toString().padLeft(2, '0') != text.substring(4, 6) ||
+                                      parsed.day.toString().padLeft(2, '0') != text.substring(6, 8)) {
+                                    return '日期无效';
+                                  }
+                                  return null;
+                                },
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: TextFormField(
+                                controller: timeText,
+                                keyboardType: TextInputType.number,
+                                decoration: const InputDecoration(labelText: '时间 UTC (HHmm) *'),
+                                validator: (value) {
+                                  final text = value?.trim() ?? '';
+                                  if (!RegExp(r'^\d{4}(\d{2})?$').hasMatch(text)) return '时间格式错误';
+                                  final normalized = text.padRight(6, '0');
+                                  final hour = int.parse(normalized.substring(0, 2));
+                                  final minute = int.parse(normalized.substring(2, 4));
+                                  final second = int.parse(normalized.substring(4, 6));
+                                  return hour > 23 || minute > 59 || second > 59 ? '时间超出范围' : null;
+                                },
+                              ),
+                            ),
+                          ],
+                        ),
+                        DropdownButtonFormField<String>(
+                          initialValue: eyeballType,
+                          decoration: const InputDecoration(labelText: 'EYEBALL 类型 *'),
+                          items: const [
+                            DropdownMenuItem(value: 'EYEBALL', child: Text('EYEBALL')),
+                            DropdownMenuItem(value: 'Online EYEBALL', child: Text('Online EYEBALL')),
+                            DropdownMenuItem(value: 'Club activity', child: Text('Club activity')),
+                            DropdownMenuItem(value: 'Other', child: Text('Other')),
+                          ],
+                          onChanged: (value) => setDialogState(() => eyeballType = value ?? 'EYEBALL'),
+                        ),
+                        TextFormField(
+                          controller: myGrid,
+                          textCapitalization: TextCapitalization.characters,
+                          decoration: const InputDecoration(labelText: '我方网格 (MY_GRIDSQUARE)'),
+                        ),
+                        TextFormField(
+                          controller: comment,
+                          decoration: const InputDecoration(labelText: '备注 (COMMENT)'),
+                          minLines: 2,
+                          maxLines: 4,
+                        ),
+                        const SizedBox(height: 5),
+                        const Align(
+                          alignment: Alignment.centerLeft,
+                          child: Text('日期和时间按 UTC 保存；我方呼号按网页端规则自动填入。', style: TextStyle(fontSize: 8, color: AppPalette.textDim)),
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
               ),
+              actions: [
+                TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('取消')),
+                FilledButton(
+                  onPressed: () {
+                    if (!formKey.currentState!.validate()) return;
+                    Navigator.pop(dialogContext, <String, dynamic>{
+                      'my_callsign': myCallsign.isNotEmpty ? myCallsign : null,
+                      'station_callsign': stationCallsign.text.trim().toUpperCase(),
+                      'qso_date': dateText.text.trim(),
+                      'time_on': timeText.text.trim(),
+                      'mode': 'EYEBALL',
+                      'submode': eyeballType,
+                      'band': 'N/A',
+                      'band_rx': 'N/A',
+                      'rst_sent': '59+',
+                      'rst_rcvd': '59+',
+                      'my_gridsquare': myGrid.text.trim().isEmpty ? null : myGrid.text.trim().toUpperCase(),
+                      'comment': comment.text.trim(),
+                      'qsl_sent': 'N',
+                      'qsl_rcvd': 'N',
+                    });
+                  },
+                  child: const Text('保存日志'),
+                ),
+              ],
             ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('取消')),
-            FilledButton(
-              onPressed: () {
-                if (!formKey.currentState!.validate()) return;
-                final frequencyValue = double.tryParse(frequency.text.trim());
-                final timeValue = timeOn.text.trim().padRight(6, '0');
-                final bandValue = band.text.trim().isNotEmpty ? band.text.trim().toUpperCase() : _bandFromFrequency(frequencyValue);
-                Navigator.pop(dialogContext, <String, dynamic>{
-                  'my_callsign': myCallsign.text.trim().toUpperCase(),
-                  'station_callsign': stationCallsign.text.trim().toUpperCase(),
-                  'qso_date': qsoDate.text.trim(),
-                  'time_on': timeValue,
-                  'freq': ?frequencyValue,
-                  if (bandValue != null && bandValue.isNotEmpty) 'band': bandValue,
-                  'mode': mode.text.trim().toUpperCase(),
-                  'rst_sent': rstSent.text.trim(),
-                  'rst_rcvd': rstRcvd.text.trim(),
-                  'comment': comment.text.trim(),
-                  'time_off': extra['time_off']!.text.trim(),
-                  'freq_rx': ?double.tryParse(extra['freq_rx']!.text.trim()),
-                  'band_rx': extra['band_rx']!.text.trim().toUpperCase(),
-                  'submode': extra['submode']!.text.trim().toUpperCase(),
-                  'tx_pwr': ?double.tryParse(extra['tx_pwr']!.text.trim()),
-                  'my_gridsquare': extra['my_gridsquare']!.text.trim().toUpperCase(),
-                  'gridsquare': extra['gridsquare']!.text.trim().toUpperCase(),
-                  'notes': extra['notes']!.text.trim(),
-                  'sat_name': extra['sat_name']!.text.trim(),
-                  'sat_mode': extra['sat_mode']!.text.trim(),
-                  'prop_mode': extra['prop_mode']!.text.trim(),
-                  'repeater_callsign': extra['repeater_callsign']!.text.trim().toUpperCase(),
-                  'repeater_location': extra['repeater_location']!.text.trim(),
-                  'uplink_freq': ?double.tryParse(extra['uplink_freq']!.text.trim()),
-                  'downlink_freq': ?double.tryParse(extra['downlink_freq']!.text.trim()),
-                  'qsl_sent': 'N',
-                  'qsl_rcvd': 'N',
-                });
-              },
-              child: const Text('保存日志'),
-            ),
-          ],
-        ),
+          );
+        },
       );
       if (payload == null || !mounted) return;
       final result = await widget.controller.api.createLog(payload);
       final offline = result['offline_pending'] == true;
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(offline ? '日志已保存到本地，联网后自动同步' : '日志已添加')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(offline ? 'EYEBALL 日志已保存到本地，联网后自动同步' : 'EYEBALL 日志已添加')),
+      );
       page = 1;
       await _load();
     } catch (e) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('添加日志失败：$e')));
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('添加 EYEBALL 日志失败：$e')));
     } finally {
-      myCallsign.dispose();
+      dateText.dispose();
+      timeText.dispose();
       stationCallsign.dispose();
-      qsoDate.dispose();
-      timeOn.dispose();
-      frequency.dispose();
-      band.dispose();
-      mode.dispose();
-      rstSent.dispose();
-      rstRcvd.dispose();
+      myGrid.dispose();
       comment.dispose();
-      for (final controller in extra.values) {
-        controller.dispose();
-      }
     }
-  }
-
-  String? _bandFromFrequency(double? frequencyMHz) {
-    if (frequencyMHz == null) return null;
-    const ranges = <(double, double, String)>[
-      (0.1357, 0.1378, '2200m'), (0.472, 0.479, '630m'), (1.8, 2.0, '160m'),
-      (3.5, 4.0, '80m'), (5.25, 5.45, '60m'), (7.0, 7.3, '40m'),
-      (10.1, 10.15, '30m'), (14.0, 14.35, '20m'), (18.068, 18.168, '17m'),
-      (21.0, 21.45, '15m'), (24.89, 24.99, '12m'), (28.0, 29.7, '10m'),
-      (50.0, 54.0, '6m'), (144.0, 148.0, '2m'), (420.0, 450.0, '70cm'),
-      (1240.0, 1300.0, '23cm'),
-    ];
-    for (final range in ranges) {
-      if (frequencyMHz >= range.$1 && frequencyMHz <= range.$2) return range.$3;
-    }
-    return null;
   }
 
   Future<void> _importAdif() async {
@@ -348,21 +329,79 @@ class _LogsScreenState extends State<LogsScreen> {
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: Text(direction == 'TC' ? '发卡方式' : '收卡方式'),
-        content: const Text('请选择本次操作类型。正常出入库按当前时间和最新编号年份处理；补录允许指定历史年份及历史状态。'),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('取消')),
-          OutlinedButton(onPressed: () => Navigator.pop(dialogContext, 'backfill'), child: const Text('补录卡片')),
-          FilledButton(onPressed: () => Navigator.pop(dialogContext, 'normal'), child: const Text('正常出入库')),
-        ],
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.inventory_2_outlined),
+              title: const Text('正常出入库'),
+              subtitle: const Text('按当前时间和最新年份分配编号'),
+              onTap: () => Navigator.pop(dialogContext, 'normal'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.history),
+              title: const Text('补录卡片'),
+              subtitle: const Text('指定历史年份和收／发卡状态'),
+              onTap: () => Navigator.pop(dialogContext, 'backfill'),
+            ),
+          ],
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('取消'))],
       ),
     );
     if (operation == null || !mounted) return;
     final fresh = selected.where((log) => !_hasCardInDirection(log, direction)).toList(growable: false);
     final existing = selected.where((log) => _hasCardInDirection(log, direction)).toList(growable: false);
 
-    // Logs that already carry a card in this direction go straight to reprint.
+    // A flag can remain set even when the original QSL card/link is missing.
+    // Offer repair explicitly instead of silently treating the log as printable.
     if (existing.isNotEmpty) {
-      await _reprintExisting(existing, direction);
+      final action = await showDialog<String>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: Text(direction == 'TC' ? '发现已有发卡记录' : '发现已有收卡记录'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: const Icon(Icons.print_outlined),
+                title: const Text('使用现有编号'),
+                subtitle: const Text('查找并打印已有 QSL 标签'),
+                onTap: () => Navigator.pop(dialogContext, 'print'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.autorenew_outlined),
+                title: const Text('重新分配 QSL 编号'),
+                subtitle: const Text('编号缺失或数据库关联异常时使用；保留可识别的卡片状态'),
+                onTap: () => Navigator.pop(dialogContext, 'reassign'),
+              ),
+            ],
+          ),
+          actions: [TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('取消'))],
+        ),
+      );
+      if (action == null) return;
+      if (action == 'print') {
+        await _reprintExisting(existing, direction);
+      } else if (action == 'reassign') {
+        try {
+          final completedStatus = direction == 'TC' ? 'out_stock' : 'in_stock';
+          final result = await widget.controller.api.reassignCards(
+            logIds: existing.map((log) => log.id).toList(growable: false),
+            direction: direction,
+            initialStatus: completedStatus,
+          );
+          if (!mounted) return;
+          final generated = result['data'] is List ? (result['data'] as List).length : 0;
+          final offline = result['offline_pending'] == true;
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(offline ? '已离线重新分配 $generated 个编号，联网后自动同步' : '已重新分配 $generated 个 QSL 编号'),
+          ));
+          await _load();
+        } catch (error) {
+          if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('重新分配失败：$error')));
+        }
+      }
     }
 
     // The rest get a freshly issued number.
@@ -439,6 +478,16 @@ class _LogsScreenState extends State<LogsScreen> {
                   ),
                   if (backfill) const SizedBox(height: 6),
                   if (backfill) const Text('将使用所选年份的独立序号继续分配，卡号仍保留两位年份前缀。', style: TextStyle(fontSize: 9, color: AppPalette.textDim)),
+                  if (!backfill) DropdownButtonFormField<String>(
+                    initialValue: initialStatus,
+                    decoration: InputDecoration(labelText: direction == 'TC' ? '本次发卡状态' : '本次收卡状态'),
+                    items: [
+                      DropdownMenuItem(value: 'pending', child: Text(direction == 'TC' ? '待出库' : '待入库')),
+                      DropdownMenuItem(value: direction == 'TC' ? 'out_stock' : 'in_stock', child: Text(direction == 'TC' ? '直接标记已出库' : '直接标记已入库')),
+                    ],
+                    onChanged: (value) => setDialogState(() => initialStatus = value ?? 'pending'),
+                  ),
+                  if (!backfill) const SizedBox(height: 8),
                   if (backfill) const SizedBox(height: 12),
                   if (backfill) DropdownButtonFormField<String>(
                     initialValue: initialStatus,
@@ -449,7 +498,8 @@ class _LogsScreenState extends State<LogsScreen> {
                     ],
                     onChanged: (value) => setDialogState(() => initialStatus = value ?? 'pending'),
                   ),
-                  if (!backfill) Text('将按当前 UTC 时间 ${formatDateTime(processedAt)} 直接${direction == 'TC' ? '出库' : '入库'}。', style: const TextStyle(fontSize: 9, color: AppPalette.textDim)),
+                  if (!backfill && initialStatus != 'pending') Text('将按当前 UTC 时间 ${formatDateTime(processedAt)} 直接${direction == 'TC' ? '出库' : '入库'}，无需再次扫码。', style: const TextStyle(fontSize: 9, color: AppPalette.textDim)),
+                  if (!backfill && initialStatus == 'pending') Text('将创建待${direction == 'TC' ? '出库' : '入库'}卡片，可稍后扫码处理。', style: const TextStyle(fontSize: 9, color: AppPalette.textDim)),
                   if (backfill && initialStatus != 'pending') ...[
                     const SizedBox(height: 8),
                     const Text('出/入库时间（默认所选年份 12 月 31 日 08:00:00）', style: TextStyle(fontSize: 9, color: AppPalette.textDim)),

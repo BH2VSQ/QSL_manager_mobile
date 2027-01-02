@@ -22,11 +22,14 @@ class _CardDetailScreenState extends State<CardDetailScreen> {
   QslCard? card;
   bool loading = false;
   bool reprinting = false;
+  bool reassigning = false;
+  String? activeQslId;
   String? error;
 
   @override
   void initState() {
     super.initState();
+    activeQslId = widget.qslId;
     _load();
   }
 
@@ -36,7 +39,7 @@ class _CardDetailScreenState extends State<CardDetailScreen> {
       error = null;
     });
     try {
-      final fresh = await widget.controller.api.getCard(widget.qslId);
+      final fresh = await widget.controller.api.getCard(activeQslId ?? widget.qslId);
       if (mounted) setState(() => card = fresh);
     } catch (e) {
       if (mounted) setState(() => error = e.toString());
@@ -100,6 +103,48 @@ class _CardDetailScreenState extends State<CardDetailScreen> {
       if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('打印失败：$e')));
     } finally {
       if (mounted) setState(() => reprinting = false);
+    }
+  }
+
+  Future<void> _reassign() async {
+    final current = card;
+    if (current == null || reassigning) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('重新分配 QSL 编号'),
+        content: Text('将为当前卡片 ${current.qslId} 生成一个新的当前年份编号，保留关联日志和现有${current.direction == 'TC' ? '出库' : '入库'}状态。旧编号将被替换。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('重新分配')),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() => reassigning = true);
+    try {
+      final result = await widget.controller.api.reassignCards(
+        qslId: current.qslId,
+        direction: current.direction,
+        initialStatus: current.status,
+      );
+      final data = result['data'];
+      final items = data is List ? data : const [];
+      if (items.isEmpty || items.first is! Map) throw Exception('服务器未返回新 QSL 编号');
+      final newId = (items.first as Map)['qsl_id']?.toString() ?? '';
+      if (newId.isEmpty) throw Exception('服务器返回的新 QSL 编号为空');
+      activeQslId = newId;
+      await _load();
+      if (!mounted) return;
+      final offline = result['offline_pending'] == true;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(offline ? '已离线重新分配为 $newId，联网后自动同步' : 'QSL 编号已更新为 $newId'),
+      ));
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('重新分配失败：$e')));
+    } finally {
+      if (mounted) setState(() => reassigning = false);
     }
   }
 
@@ -196,6 +241,17 @@ class _CardDetailScreenState extends State<CardDetailScreen> {
                                   ),
                                 ),
                               ]),
+                              const SizedBox(height: 8),
+                              SizedBox(
+                                width: double.infinity,
+                                child: OutlinedButton.icon(
+                                  onPressed: reassigning ? null : _reassign,
+                                  icon: reassigning
+                                      ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
+                                      : const Icon(Icons.autorenew_outlined, size: 17),
+                                  label: Text(reassigning ? '正在重新分配…' : '重新分配 QSL 编号'),
+                                ),
+                              ),
                             ]),
                           ),
                           const SizedBox(height: 12),

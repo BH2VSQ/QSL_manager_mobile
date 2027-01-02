@@ -834,6 +834,164 @@ class QslApi {
     }
   }
 
+  /// Reassigns one existing QSL card or repairs selected logs whose ADIF
+  /// sent/received flag says assigned but whose card/link can no longer be found.
+  /// The online request is never retried offline after an ambiguous timeout.
+  Future<Map<String, dynamic>> reassignCards({
+    String? qslId,
+    List<int> logIds = const [],
+    required String direction,
+    int? year,
+    String initialStatus = 'pending',
+  }) async {
+    if (!['RC', 'TC'].contains(direction)) throw const QslApiException('编号方向无效');
+    final offlineAtStart = offlineMode;
+    final allocationYear = year ?? DateTime.now().year;
+    if (allocationYear < 2000 || allocationYear > 2099) throw const QslApiException('QSL 编号年份必须在 2000 至 2099 之间');
+    final completedStatus = direction == 'TC' ? 'out_stock' : 'in_stock';
+    if (initialStatus != 'pending' && initialStatus != completedStatus) {
+      throw const QslApiException('所选出入库状态与卡片方向不匹配');
+    }
+
+    try {
+      final response = _map(await _request('POST', '/qsl/reassign', body: {
+        if (qslId != null && qslId.trim().isNotEmpty) 'qsl_id': qslId.trim(),
+        if (logIds.isNotEmpty) 'log_ids': logIds,
+        'direction': direction,
+        'year': allocationYear,
+        'initial_status': initialStatus,
+      }));
+      try {
+        await syncNow();
+      } catch (_) {
+        // Server commit succeeded; the next regular delta sync will refresh cache.
+      }
+      return response;
+    } catch (error) {
+      if (!_canUseOffline(error)) rethrow;
+      if (!offlineAtStart) {
+        throw QslApiException('服务器连接在重新分配过程中中断。为避免重复颁发编号，请先刷新卡片状态后重试。原始错误：$error');
+      }
+    }
+
+    final allLinks = await localDb.listRecords('qsl_log_link');
+    final allCards = await localDb.listRecords('qsl_cards');
+    final cardsById = <String, Map<String, dynamic>>{
+      for (final item in allCards) (item['qsl_id'] ?? '').toString(): item,
+    };
+    final effectiveLogIds = <int>{...logIds};
+    final requestedId = qslId?.trim() ?? '';
+    if (effectiveLogIds.isEmpty && requestedId.isNotEmpty) {
+      effectiveLogIds.addAll(allLinks
+          .where((link) => link['qsl_id']?.toString() == requestedId)
+          .map((link) => int.tryParse((link['log_id'] ?? '').toString()))
+          .whereType<int>());
+    }
+    if (effectiveLogIds.isEmpty) {
+      throw const QslApiException('离线缓存中没有该卡片的关联日志；请先连接服务端刷新，或从日志列表选择需要修复的记录');
+    }
+
+    final groups = <String, List<int>>{};
+    final sourceCards = <String, Map<String, dynamic>>{};
+    for (final id in effectiveLogIds) {
+      final log = await localDb.getRecord('logs', id.toString());
+      if (log == null) throw QslApiException('本地缓存中缺少日志 $id，无法重新分配');
+      final matchingLinks = allLinks.where((link) {
+        if ((link['log_id'] ?? '').toString() != id.toString()) return false;
+        final linkedId = (link['qsl_id'] ?? '').toString();
+        final linkedCard = cardsById[linkedId];
+        final idDirection = linkedId.length >= 10 ? linkedId.substring(8, 10).toUpperCase() : '';
+        return linkedCard?['direction']?.toString().toUpperCase() == direction || idDirection == direction;
+      }).toList(growable: false);
+      if (matchingLinks.length > 1) throw QslApiException('日志 $id 存在多个同方向 QSL 关联，请先在线检查数据');
+      final oldId = matchingLinks.isEmpty ? '' : (matchingLinks.single['qsl_id'] ?? '').toString();
+      final source = oldId.isEmpty ? null : cardsById[oldId];
+      final orphanCallsign = (log['station_callsign'] ?? '').toString().trim().toUpperCase();
+      final groupKey = source == null ? 'orphan:$direction:${orphanCallsign.isEmpty ? 'LOG-$id' : orphanCallsign}' : oldId;
+      groups.putIfAbsent(groupKey, () => <int>[]).add(id);
+      if (source != null) sourceCards[groupKey] = source;
+    }
+
+    final yearCode = (allocationYear % 100).toString().padLeft(2, '0');
+    final counterKey = '$yearCode:$direction';
+    final counter = await localDb.getRecord('qsl_serial_counter', counterKey);
+    var serial = int.tryParse((counter?['last_serial'] ?? '0').toString()) ?? 0;
+    final pattern = RegExp('^$yearCode(\\d{6})$direction[0-9A-F]{16}$', caseSensitive: false);
+    for (final item in allCards) {
+      final match = pattern.firstMatch((item['qsl_id'] ?? '').toString().toUpperCase());
+      if (match != null) serial = max(serial, int.tryParse(match.group(1)!) ?? 0);
+    }
+
+    final now = DateTime.now().toUtc();
+    final nowText = '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')} ${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}:${now.second.toString().padLeft(2, '0')}';
+    final nowIso = now.toIso8601String();
+    final statusField = direction == 'TC' ? 'qsl_sent' : 'qsl_rcvd';
+    final dateField = direction == 'TC' ? 'qsl_sent_date' : 'qsl_rcvd_date';
+    final generated = <Map<String, dynamic>>[];
+
+    for (final entry in groups.entries) {
+      final source = sourceCards[entry.key];
+      final status = source?['status']?.toString() ?? initialStatus;
+      if (status != 'pending' && status != completedStatus) {
+        throw QslApiException('源卡片状态 $status 与方向不匹配');
+      }
+      final processedAt = status == 'pending' ? null : (source?['processed_at']?.toString().isNotEmpty == true ? source!['processed_at'].toString() : nowText);
+      final processedDate = status == 'pending' ? null : processedAt!.substring(0, 10).replaceAll('-', '');
+      serial++;
+      final randomHex = LocalDatabase.newId().replaceAll('-', '').toUpperCase().substring(0, 16);
+      final newQslId = '$yearCode${serial.toString().padLeft(6, '0')}$direction$randomHex';
+      final ids = entry.value;
+      final newCard = <String, dynamic>{
+        'qsl_id': newQslId,
+        'direction': direction,
+        'status': status,
+        'processed_at': processedAt,
+        'created_at': nowIso,
+        'updated_at': nowIso,
+        'log_ids': ids,
+      };
+      final updatedLogs = <String, Map<String, dynamic>>{};
+      for (final id in ids) {
+        final log = await localDb.getRecord('logs', id.toString());
+        if (log == null) throw QslApiException('本地缓存中缺少日志 $id，无法重新分配');
+        updatedLogs[id.toString()] = <String, dynamic>{
+          ...log,
+          statusField: 'Y',
+          dateField: processedDate,
+          'updated_at': nowIso,
+        };
+      }
+      await localDb.applyOfflineQslReassignment(
+        newCard: newCard,
+        logIds: ids,
+        statusField: statusField,
+        dateField: dateField,
+        direction: direction,
+        updatedLogs: updatedLogs,
+      );
+      generated.add({
+        'qsl_id': newQslId,
+        'old_qsl_id': source?['qsl_id'],
+        'direction': direction,
+        'status': status,
+        'processed_at': processedAt,
+        'log_ids': ids,
+      });
+    }
+
+    await localDb.putRecord('qsl_serial_counter', counterKey, {
+      'year': yearCode,
+      'direction': direction,
+      'last_serial': serial,
+    });
+    return {
+      'success': true,
+      'data': generated,
+      'offline_pending': true,
+      'message': '已在本机重新分配编号，联网后自动同步服务器',
+    };
+  }
+
   Future<Map<String, dynamic>> _generateCardsOffline({
     required List<int> logIds,
     required String direction,

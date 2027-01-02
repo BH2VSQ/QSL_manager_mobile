@@ -71,6 +71,7 @@ class LocalDatabase {
     'qsl_cards',
     'qsl_log_link',
     'callsigns',
+    'notes',
     'addresses',
     'sender_default',
     'qsl_serial_counter',
@@ -218,14 +219,21 @@ class LocalDatabase {
     }
 
     final manifest = decoded['manifest'];
-    if (manifest is! Map || manifest['entities'] is! List || manifest['record_counts'] is! Map ||
-        _portableEntities.any((entity) => !(manifest['entities'] as List).contains(entity))) {
+    final manifestEntities = manifest is Map && manifest['entities'] is List
+        ? (manifest['entities'] as List).map((value) => value.toString()).toSet()
+        : <String>{};
+    if (manifest is! Map || manifest['record_counts'] is! Map ||
+        _portableEntities.where((entity) => entity != 'notes').any((entity) => !manifestEntities.contains(entity))) {
       throw const FormatException('备份清单缺少必要的数据实体或记录数量');
     }
     final encodedEntities = decoded['data'];
     if (encodedEntities is! Map) throw const FormatException('备份缺少数据段');
     final data = <String, List<Map<String, dynamic>>>{};
     for (final entity in _portableEntities) {
+      if (entity == 'notes' && !manifestEntities.contains('notes')) {
+        data[entity] = <Map<String, dynamic>>[]; // Older v2 packs predate the notebook entity.
+        continue;
+      }
       final rows = _decodePortableEntity(encodedEntities[entity], entity);
       final manifestCounts = manifest['record_counts'] as Map;
       if (int.tryParse(manifestCounts[entity].toString()) != rows.length) {
@@ -240,6 +248,15 @@ class LocalDatabase {
     final syncMeta = mobileState['sync_meta'];
     if (pending != null && pending is! List) throw const FormatException('待同步修改数据格式无效');
     if (syncMeta != null && syncMeta is! Map) throw const FormatException('同步状态数据格式无效');
+
+    // Preserve local notebook data when restoring a legacy v2 pack that was
+    // created before the notes entity existed. Such a backup cannot represent
+    // whether notes were intentionally empty or simply unsupported.
+    final preserveExistingNotes = !manifestEntities.contains('notes');
+    final existingNotes = preserveExistingNotes ? await listRecords('notes') : const <Map<String, dynamic>>[];
+    final existingNoteChanges = preserveExistingNotes
+        ? await _database.query('pending_changes', where: 'entity = ?', whereArgs: ['notes'], orderBy: 'created_at ASC')
+        : const <Map<String, Object?>>[];
 
     await _database.transaction((transaction) async {
       await transaction.delete('records');
@@ -276,6 +293,29 @@ class LocalDatabase {
           'base_payload': basePayload == null ? null : jsonEncode(basePayload),
           'created_at': (change['created_at'] ?? DateTime.now().toUtc().toIso8601String()).toString(),
         }, conflictAlgorithm: ConflictAlgorithm.ignore);
+      }
+
+      if (preserveExistingNotes) {
+        for (final record in existingNotes) {
+          final id = _recordId('notes', record);
+          if (id.isEmpty) continue;
+          await transaction.insert('records', {
+            'entity': 'notes',
+            'record_id': id,
+            'payload': jsonEncode(record),
+            'updated_at': (record['updated_at'] ?? record['created_at'] ?? '').toString(),
+          }, conflictAlgorithm: ConflictAlgorithm.replace);
+        }
+        for (final change in existingNoteChanges) {
+          await transaction.insert('pending_changes', {
+            'change_id': change['change_id'],
+            'entity': 'notes',
+            'operation': change['operation'],
+            'payload': change['payload'],
+            'base_payload': change['base_payload'],
+            'created_at': change['created_at'],
+          }, conflictAlgorithm: ConflictAlgorithm.ignore);
+        }
       }
 
       final fromWeb = source['platform'] == 'web';
@@ -515,6 +555,93 @@ class LocalDatabase {
     }
   }
 
+  /// Atomically replaces selected QSL links with a newly allocated card and
+  /// queues all corresponding upserts/deletes for offline synchronization.
+  /// Existing source cards are retained when they still have unselected links.
+  Future<void> applyOfflineQslReassignment({
+    required Map<String, dynamic> newCard,
+    required List<int> logIds,
+    required String statusField,
+    required String dateField,
+    required String direction,
+    required Map<String, Map<String, dynamic>> updatedLogs,
+  }) async {
+    if (!['qsl_sent', 'qsl_rcvd'].contains(statusField) ||
+        !['qsl_sent_date', 'qsl_rcvd_date'].contains(dateField)) {
+      throw ArgumentError('Invalid QSL status fields');
+    }
+    final newQslId = (newCard['qsl_id'] ?? '').toString();
+    if (newQslId.isEmpty || logIds.isEmpty) throw ArgumentError('A new QSL ID and log IDs are required');
+    final now = DateTime.now().toUtc().toIso8601String();
+
+    await _database.transaction((transaction) async {
+      final currentLinksRows = await transaction.query('records', columns: ['record_id', 'payload'], where: 'entity = ?', whereArgs: ['qsl_log_link']);
+      final selected = logIds.map((id) => id.toString()).toSet();
+      final oldQslIds = <String>{};
+
+      await transaction.insert('records', {
+        'entity': 'qsl_cards',
+        'record_id': newQslId,
+        'payload': jsonEncode(newCard),
+        'updated_at': now,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+      await _insertPendingChange(transaction, 'qsl_cards', 'upsert', newCard);
+
+      for (final row in currentLinksRows) {
+        final link = _decodeMap(row['payload']);
+        final logId = (link['log_id'] ?? '').toString();
+        final oldQslId = (link['qsl_id'] ?? '').toString();
+        if (!selected.contains(logId) || oldQslId.isEmpty || oldQslId == newQslId) continue;
+        final oldCardRows = await transaction.query('records', columns: ['payload'], where: 'entity = ? AND record_id = ?', whereArgs: ['qsl_cards', oldQslId], limit: 1);
+        final oldCard = oldCardRows.isEmpty ? <String, dynamic>{} : _decodeMap(oldCardRows.first['payload']);
+        final idDirection = oldQslId.length >= 10 ? oldQslId.substring(8, 10).toUpperCase() : '';
+        if (oldCard['direction']?.toString().toUpperCase() != direction && idDirection != direction) continue;
+        oldQslIds.add(oldQslId);
+        await transaction.delete('records', where: 'entity = ? AND record_id = ?', whereArgs: ['qsl_log_link', row['record_id']]);
+        await _insertPendingChange(transaction, 'qsl_log_link', 'delete', link);
+      }
+
+      for (final id in logIds) {
+        final link = <String, dynamic>{'qsl_id': newQslId, 'log_id': id};
+        await transaction.insert('records', {
+          'entity': 'qsl_log_link',
+          'record_id': '$newQslId:$id',
+          'payload': jsonEncode(link),
+          'updated_at': now,
+        }, conflictAlgorithm: ConflictAlgorithm.replace);
+        await _insertPendingChange(transaction, 'qsl_log_link', 'upsert', link);
+
+        final updatedLog = updatedLogs[id.toString()];
+        if (updatedLog == null) continue;
+        final existingRows = await transaction.query('records', columns: ['payload'], where: 'entity = ? AND record_id = ?', whereArgs: ['logs', id.toString()], limit: 1);
+        final baseLog = existingRows.isEmpty ? null : _decodeMap(existingRows.first['payload']);
+        await transaction.insert('records', {
+          'entity': 'logs',
+          'record_id': id.toString(),
+          'payload': jsonEncode(updatedLog),
+          'updated_at': now,
+        }, conflictAlgorithm: ConflictAlgorithm.replace);
+        await _insertPendingChange(transaction, 'logs', 'upsert', updatedLog, basePayload: baseLog);
+      }
+
+      for (final oldQslId in oldQslIds) {
+        final remainingRows = await transaction.query('records', columns: ['payload'], where: 'entity = ?', whereArgs: ['qsl_log_link']);
+        final hasRemaining = remainingRows.any((row) {
+          final link = _decodeMap(row['payload']);
+          return link['qsl_id']?.toString() == oldQslId;
+        });
+        if (!hasRemaining) {
+          final cardRows = await transaction.query('records', columns: ['payload'], where: 'entity = ? AND record_id = ?', whereArgs: ['qsl_cards', oldQslId], limit: 1);
+          if (cardRows.isNotEmpty) {
+            final oldCard = _decodeMap(cardRows.first['payload']);
+            await transaction.delete('records', where: 'entity = ? AND record_id = ?', whereArgs: ['qsl_cards', oldQslId]);
+            await _insertPendingChange(transaction, 'qsl_cards', 'delete', {...oldCard, 'qsl_id': oldQslId, 'deleted_at': now});
+          }
+        }
+      }
+    });
+  }
+
   /// Updates the local inventory records and queues the matching server scan
   /// mutation in one SQLite transaction so a process restart cannot split them.
   Future<void> applyOfflineScan({
@@ -648,7 +775,7 @@ class LocalDatabase {
         'address': int.tryParse(await getMeta('cursor_address') ?? '0') ?? 0,
       };
 
-  static const int snapshotSchemaVersion = 2;
+  static const int snapshotSchemaVersion = 3;
 
   Future<bool> get hasBootstrapped async =>
       (await getMeta('bootstrapped')) == 'true' &&
@@ -665,6 +792,7 @@ class LocalDatabase {
       'qsl_cards',
       'qsl_log_link',
       'callsigns',
+      'notes',
       'addresses',
       'qsl_serial_counter',
       'print_queue',
@@ -684,6 +812,11 @@ class LocalDatabase {
         }
         continue;
       }
+      if (raw == null && entity == 'notes' &&
+          int.tryParse((snapshot['snapshot_meta'] is Map ? snapshot['snapshot_meta']['version'] : 2).toString()) == 2) {
+        normalized[entity] = <Map<String, dynamic>>[];
+        continue;
+      }
       if (raw is! List) {
         throw FormatException('服务端完整快照缺少 $entity 数据，拒绝标记同步完成');
       }
@@ -695,8 +828,8 @@ class LocalDatabase {
 
     final snapshotMeta = snapshot['snapshot_meta'];
     if (snapshotMeta is Map) {
-      if (snapshotMeta['complete'] != true ||
-          int.tryParse(snapshotMeta['version'].toString()) != snapshotSchemaVersion) {
+      final serverVersion = int.tryParse(snapshotMeta['version'].toString());
+      if (snapshotMeta['complete'] != true || (serverVersion != 2 && serverVersion != snapshotSchemaVersion)) {
         throw const FormatException('服务端快照未声明为受支持的完整快照');
       }
       final advertisedCounts = snapshotMeta['record_counts'];
@@ -704,6 +837,7 @@ class LocalDatabase {
         throw const FormatException('服务端完整快照缺少记录数量清单');
       }
       for (final entity in entities) {
+        if (entity == 'notes' && serverVersion == 2 && !advertisedCounts.containsKey(entity)) continue;
         final expected = int.tryParse(advertisedCounts[entity].toString());
         if (expected == null || expected != normalized[entity]!.length) {
           throw FormatException('$entity 完整快照记录数量校验失败');
@@ -795,7 +929,7 @@ class LocalDatabase {
 
   Future<Map<String, int>> cacheCounts() async {
     const entities = [
-      'logs', 'qsl_cards', 'qsl_log_link', 'callsigns', 'addresses',
+      'logs', 'qsl_cards', 'qsl_log_link', 'callsigns', 'notes', 'addresses',
       'qsl_serial_counter', 'print_queue', 'sender_default',
     ];
     final result = <String, int>{};
@@ -872,6 +1006,8 @@ class LocalDatabase {
         return '${record['qsl_id'] ?? ''}:${record['log_id'] ?? ''}';
       case 'callsigns':
         return (record['callsign'] ?? '').toString();
+      case 'notes':
+        return (record['id'] ?? '').toString();
       case 'addresses':
         return (record['callsign'] ?? '').toString();
       case 'sender_default':
