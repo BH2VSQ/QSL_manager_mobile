@@ -629,9 +629,25 @@ class QslApi {
     await syncNow();
   }
 
-  Future<List<QslCard>> searchCards({String prefix = '', String status = ''}) async {
+  bool _matchesCardSearchValue(String value, String search) {
+    final candidate = value.trim().toUpperCase();
+    final query = search.trim().toUpperCase();
+    if (query.isEmpty) return true;
+    if (query.contains('*')) {
+      final expression = RegExp('^${RegExp.escape(query).replaceAll(r'\*', '.*')}\$');
+      return expression.hasMatch(candidate);
+    }
+    return candidate.contains(query);
+  }
+
+  Future<List<QslCard>> searchCards({String prefix = '', String status = '', String search = '', String direction = ''}) async {
     try {
-      final raw = _data(await _request('GET', '/qsl/search', query: {'prefix': prefix, 'status': status}));
+      final raw = _data(await _request('GET', '/qsl/search', query: {
+        'prefix': prefix,
+        'status': status,
+        'search': search,
+        'direction': direction,
+      }));
       final list = raw is List ? raw : _map(raw)['cards'] ?? [];
       if (list is! List) return const [];
       final cards = list.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
@@ -649,17 +665,47 @@ class QslApi {
       if (!_canUseOffline(error)) rethrow;
       final list = await localDb.listRecords('qsl_cards');
       final links = await localDb.listRecords('qsl_log_link');
+      final logs = await localDb.listRecords('logs');
+      final logsById = <String, Map<String, dynamic>>{
+        for (final log in logs) (log['id'] ?? '').toString(): log,
+      };
       final statuses = status.split(',').map((value) => value.trim()).where((value) => value.isNotEmpty).toSet();
       final filtered = list.where((card) {
         final id = card['qsl_id']?.toString().toUpperCase() ?? '';
         if (prefix.isNotEmpty && !id.startsWith(prefix.toUpperCase())) return false;
         if (statuses.isNotEmpty && !statuses.contains(card['status']?.toString())) return false;
+        if (direction.isNotEmpty && card['direction']?.toString().toUpperCase() != direction.toUpperCase()) return false;
+        if (search.trim().isNotEmpty) {
+          final linkedIds = links
+              .where((link) => link['qsl_id']?.toString() == card['qsl_id']?.toString())
+              .map((link) => (link['log_id'] ?? '').toString());
+          final relatedLogs = linkedIds.map((logId) => logsById[logId]).whereType<Map<String, dynamic>>();
+          final cachedCallsigns = card['callsigns'] is List ? (card['callsigns'] as List).map((value) => value.toString()) : const <String>[];
+          final callMatch = relatedLogs.any((log) =>
+            _matchesCardSearchValue(log['station_callsign']?.toString() ?? '', search) ||
+            _matchesCardSearchValue(log['my_callsign']?.toString() ?? '', search)
+          ) || cachedCallsigns.any((value) => _matchesCardSearchValue(value, search));
+          if (!_matchesCardSearchValue(id, search) && !callMatch) return false;
+        }
         return true;
       }).map((card) {
         final id = card['qsl_id']?.toString();
+        final cardLinks = links.where((link) => link['qsl_id']?.toString() == id).toList(growable: false);
+        final relatedLogs = cardLinks
+            .map((link) => logsById[(link['log_id'] ?? '').toString()])
+            .whereType<Map<String, dynamic>>()
+            .toList(growable: false);
+        final derivedCallsigns = relatedLogs
+            .map((log) => (log['station_callsign'] ?? '').toString().trim().toUpperCase())
+            .where((value) => value.isNotEmpty)
+            .toSet()
+            .toList(growable: false);
         return <String, dynamic>{
           ...card,
-          'log_ids': links.where((link) => link['qsl_id']?.toString() == id).map((link) => link['log_id']).toList(),
+          'log_ids': cardLinks.map((link) => link['log_id']).toList(),
+          'callsigns': derivedCallsigns.isNotEmpty
+              ? derivedCallsigns
+              : (card['callsigns'] is List ? card['callsigns'] : const []),
         };
       }).toList()
         ..sort((a, b) => (b['created_at']?.toString() ?? '').compareTo(a['created_at']?.toString() ?? ''));
@@ -826,35 +872,131 @@ class QslApi {
       return response;
     } catch (error) {
       if (!_canUseOffline(error)) rethrow;
-      final card = await localDb.getRecord('qsl_cards', qslId);
-      if (card == null || card['direction']?.toString() != direction) {
+
+      final targetCard = await localDb.getRecord('qsl_cards', qslId);
+      if (targetCard == null || targetCard['direction']?.toString() != direction) {
         throw QslApiException('本地没有方向匹配的 QSL 编号 $qslId');
       }
+
       final cards = await localDb.listRecords('qsl_cards');
+      final cardsById = <String, Map<String, dynamic>>{
+        for (final item in cards) (item['qsl_id'] ?? '').toString(): item,
+      };
       final links = await localDb.listRecords('qsl_log_link');
       final statusField = direction == 'TC' ? 'qsl_sent' : 'qsl_rcvd';
+      final dateField = direction == 'TC' ? 'qsl_sent_date' : 'qsl_rcvd_date';
+      final targetDates = <String>[];
+      for (final link in links.where((link) => link['qsl_id']?.toString() == qslId)) {
+        final linkedLog = await localDb.getRecord('logs', (link['log_id'] ?? '').toString());
+        final value = linkedLog?[dateField]?.toString() ?? '';
+        if (value.isNotEmpty) targetDates.add(value);
+      }
+      targetDates.sort();
+      final latestTargetDate = targetDates.isEmpty ? '' : targetDates.last;
+      final now = DateTime.now().toUtc().toIso8601String();
       final merged = <int>[];
+      final skipped = <int>[];
+      final movePlan = <Map<String, dynamic>>[];
+
+      // Validate the entire selection before mutating local records. This keeps
+      // a failed offline merge from leaving only part of the selected logs moved.
       for (final id in logIds.toSet()) {
         final log = await localDb.getRecord('logs', id.toString());
         if (log == null) throw QslApiException('本地缓存中缺少日志 $id');
-        final existingLink = links.firstWhere(
-          (link) => (link['log_id'] ?? '').toString() == id.toString() && cards.any((item) =>
-            item['qsl_id']?.toString() == link['qsl_id']?.toString() && item['direction']?.toString() == direction),
-          orElse: () => <String, dynamic>{},
+
+        final linkedCards = <Map<String, dynamic>>[];
+        for (final link in links.where((link) => (link['log_id'] ?? '').toString() == id.toString())) {
+          final linkedCard = cardsById[(link['qsl_id'] ?? '').toString()];
+          if (linkedCard != null && linkedCard['direction']?.toString() == direction) {
+            linkedCards.add(linkedCard);
+          }
+        }
+        final targetAlreadyLinked = linkedCards.any((item) => item['qsl_id']?.toString() == qslId);
+        final sourceCards = linkedCards.where((item) => item['qsl_id']?.toString() != qslId).toList(growable: false);
+
+        if (targetAlreadyLinked) {
+          if (sourceCards.isNotEmpty) {
+            throw QslApiException('日志 $id 同时关联目标编号和其他编号，请先检查数据');
+          }
+          skipped.add(id);
+          continue;
+        }
+        if (sourceCards.length > 1) {
+          throw QslApiException('日志 $id 同时关联多个${direction == 'TC' ? '发卡' : '收卡'}编号，请先检查数据');
+        }
+
+        final sourceCard = sourceCards.isEmpty ? null : sourceCards.first;
+        if (sourceCard != null && (sourceCard['status']?.toString() ?? 'pending') != (targetCard['status']?.toString() ?? 'pending')) {
+          throw QslApiException('日志 $id 所属编号 ${sourceCard['qsl_id']} 与目标编号状态不同，无法合并');
+        }
+        if (sourceCard == null && log[statusField]?.toString().toUpperCase() == 'Y') {
+          throw QslApiException('日志 $id 的${direction == 'TC' ? '发卡' : '收卡'}状态已标记，但没有找到对应编号关联，无法安全合并');
+        }
+
+        final updatedLog = <String, dynamic>{
+          ...log,
+          statusField: 'Y',
+          if (sourceCard == null && (targetCard['status']?.toString() ?? 'pending') != 'pending')
+            dateField: latestTargetDate.isNotEmpty ? latestTargetDate : (log[dateField]?.toString().isNotEmpty == true ? log[dateField] : DateTime.now().toIso8601String().substring(0, 10).replaceAll('-', '')),
+          'updated_at': now,
+        };
+        movePlan.add({
+          'id': id,
+          'source_qsl_id': sourceCard?['qsl_id']?.toString(),
+          'log': log,
+          'updated_log': updatedLog,
+        });
+      }
+
+      final sourceCardIds = <String>{};
+      for (final move in movePlan) {
+        final id = move['id'] as int;
+        final sourceQslId = move['source_qsl_id']?.toString();
+        if (sourceQslId != null && sourceQslId.isNotEmpty) {
+          await localDb.deleteCardLogLink(sourceQslId, id, queueSync: true);
+          sourceCardIds.add(sourceQslId);
+        }
+        final newLink = {'qsl_id': qslId, 'log_id': id};
+        await localDb.putRecord(
+          'qsl_log_link',
+          '$qslId:$id',
+          newLink,
+          queueSync: true,
+          basePayload: const {},
+          syncPayload: newLink,
         );
-        if (existingLink.isNotEmpty) {
-          if (existingLink['qsl_id']?.toString() == qslId) continue;
-          throw QslApiException('日志 $id 已关联到其他 $direction 编号');
-        }
-        if (log[statusField]?.toString().toUpperCase() == 'Y') {
-          throw QslApiException('日志 $id 已标记为已发卡或已收卡');
-        }
-        final link = {'qsl_id': qslId, 'log_id': id};
-        await localDb.putRecord('qsl_log_link', '$qslId:$id', link, queueSync: true, basePayload: const {}, syncPayload: link);
-        await localDb.putRecord('logs', id.toString(), {...log, statusField: 'Y', 'updated_at': DateTime.now().toUtc().toIso8601String()}, queueSync: true, basePayload: log);
+        final log = move['log'] as Map<String, dynamic>;
+        final updatedLog = move['updated_log'] as Map<String, dynamic>;
+        await localDb.putRecord('logs', id.toString(), updatedLog, queueSync: true, basePayload: log, syncPayload: updatedLog);
         merged.add(id);
       }
-      return {'success': true, 'data': {'qsl_id': qslId, 'direction': direction, 'merged_count': merged.length, 'merged_log_ids': merged}, 'offline_pending': true};
+
+      final emptiedSources = <String>[];
+      for (final sourceQslId in sourceCardIds) {
+        final remaining = await localDb.listRecords('qsl_log_link');
+        if (!remaining.any((link) => link['qsl_id']?.toString() == sourceQslId)) {
+          await localDb.deleteRecord('qsl_cards', sourceQslId, queueSync: true);
+          emptiedSources.add(sourceQslId);
+        }
+      }
+
+      if (merged.isNotEmpty) {
+        final updatedTarget = <String, dynamic>{...targetCard, 'updated_at': now};
+        await localDb.putRecord('qsl_cards', qslId, updatedTarget, queueSync: true, basePayload: targetCard, syncPayload: updatedTarget);
+      }
+
+      return {
+        'success': true,
+        'data': {
+          'qsl_id': qslId,
+          'direction': direction,
+          'merged_count': merged.length,
+          'merged_log_ids': merged,
+          'skipped_log_ids': skipped,
+          'emptied_source_qsl_ids': emptiedSources,
+        },
+        'offline_pending': true,
+      };
     }
   }
 

@@ -169,6 +169,7 @@ class QslCard {
     this.stationCallsign = '',
     this.logCount = 0,
     this.logIds = const [],
+    this.callsigns = const [],
     this.logs = const [],
     this.createdAt = '',
     this.updatedAt = '',
@@ -182,6 +183,7 @@ class QslCard {
   final String stationCallsign;
   final int logCount;
   final List<int> logIds;
+  final List<String> callsigns;
   final List<Map<String, dynamic>> logs;
   final String createdAt;
   final String updatedAt;
@@ -201,6 +203,11 @@ class QslCard {
       stationCallsign: _asString(json['station_callsign']),
       logCount: _asInt(json['log_count']) == 0 ? (ids.isNotEmpty ? ids.length : logs.length) : _asInt(json['log_count']),
       logIds: resolvedIds,
+      callsigns: (json['callsigns'] is List ? (json['callsigns'] as List) : const [])
+          .map((value) => value.toString().trim().toUpperCase())
+          .where((value) => value.isNotEmpty)
+          .toSet()
+          .toList(growable: false),
       logs: logs,
       createdAt: _asString(json['created_at']),
       updatedAt: _asString(json['updated_at']),

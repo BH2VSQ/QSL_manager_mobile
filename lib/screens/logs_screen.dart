@@ -394,59 +394,124 @@ class _LogsScreenState extends State<LogsScreen> {
   Future<void> _mergeSelectedIntoExisting(String direction) async {
     if (selectedIds.isEmpty || generating) return;
     final selected = logs.where((log) => selectedIds.contains(log.id)).toList(growable: false);
-    final unassigned = selected.where((log) => !_hasCardInDirection(log, direction)).toList(growable: false);
-    if (unassigned.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('所选日志均已分配对应方向的编号')));
-      return;
-    }
+    if (selected.isEmpty) return;
 
     setState(() => generating = true);
+    final queryController = TextEditingController();
     try {
-      final cards = await widget.controller.api.searchCards();
-      final candidates = cards.where((card) => card.direction == direction && card.qslId.isNotEmpty).toList(growable: false);
-      if (candidates.isEmpty) {
-        if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('当前没有可用于合并的${direction == 'TC' ? '发卡' : '收卡'}编号')));
-        return;
+      var candidates = await widget.controller.api.searchCards(direction: direction);
+      String? selectedQslId = candidates.isEmpty ? null : candidates.first.qslId;
+      bool searching = false;
+      bool dialogOpen = true;
+      String? searchError;
+
+      Future<void> searchCandidates(void Function(void Function()) setDialogState) async {
+        if (searching) return;
+        setDialogState(() {
+          searching = true;
+          searchError = null;
+        });
+        try {
+          final results = await widget.controller.api.searchCards(
+            search: queryController.text.trim(),
+            direction: direction,
+          );
+          if (!dialogOpen) return;
+          setDialogState(() {
+            candidates = results;
+            if (selectedQslId != null && !results.any((card) => card.qslId == selectedQslId)) {
+              selectedQslId = null;
+            }
+            if (selectedQslId == null && results.isNotEmpty) selectedQslId = results.first.qslId;
+          });
+        } catch (error) {
+          if (dialogOpen) setDialogState(() => searchError = error.toString());
+        } finally {
+          if (dialogOpen) setDialogState(() => searching = false);
+        }
       }
-      String selectedQslId = candidates.first.qslId;
+
       final target = await showDialog<String>(
         context: context,
         builder: (dialogContext) => StatefulBuilder(
           builder: (dialogContext, setDialogState) => AlertDialog(
             title: const Text('合并到已有编号'),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('将 ${unassigned.length} 条未分配日志合并至目标编号。'),
-                const SizedBox(height: 12),
-                DropdownButtonFormField<String>(
-                  initialValue: selectedQslId,
-                  isExpanded: true,
-                  decoration: const InputDecoration(labelText: '目标 QSL 编号'),
-                  items: candidates.map((card) => DropdownMenuItem(
-                    value: card.qslId,
-                    child: Text('${card.qslId}  ·  ${card.status}  ·  ${card.logCount} 条日志', overflow: TextOverflow.ellipsis),
-                  )).toList(growable: false),
-                  onChanged: (value) => setDialogState(() => selectedQslId = value ?? selectedQslId),
-                ),
-                if (selected.length != unassigned.length) ...[
+            content: SizedBox(
+              width: 520,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('将 ${selected.length} 条所选日志合并至目标编号。可包含未分配日志和其他同方向编号中的日志。'),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: queryController,
+                          decoration: const InputDecoration(
+                            labelText: '搜索呼号或 QSL 编号',
+                            hintText: '支持 * 通配符',
+                            isDense: true,
+                          ),
+                          onSubmitted: (_) => searchCandidates(setDialogState),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      IconButton(
+                        tooltip: '搜索',
+                        onPressed: searching ? null : () => searchCandidates(setDialogState),
+                        icon: searching
+                            ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                            : const Icon(Icons.search),
+                      ),
+                    ],
+                  ),
+                  if (searchError != null) ...[
+                    const SizedBox(height: 6),
+                    Text(searchError!, style: const TextStyle(color: Colors.red, fontSize: 11)),
+                  ],
                   const SizedBox(height: 8),
-                  Text('已自动跳过 ${selected.length - unassigned.length} 条已有编号日志。', style: const TextStyle(fontSize: 9, color: AppPalette.textDim)),
+                  Text('选择目标${direction == 'TC' ? '发卡' : '收卡'}编号', style: const TextStyle(fontSize: 11, color: AppPalette.textDim)),
+                  const SizedBox(height: 4),
+                  SizedBox(
+                    height: 260,
+                    child: candidates.isEmpty
+                        ? Center(child: Text(searching ? '正在搜索…' : '没有匹配的已有编号'))
+                        : ListView.builder(
+                            itemCount: candidates.length,
+                            itemBuilder: (context, index) {
+                              final card = candidates[index];
+                              final callsigns = card.callsigns.isEmpty ? '呼号信息未缓存' : card.callsigns.join(' / ');
+                              return RadioListTile<String>(
+                                dense: true,
+                                value: card.qslId,
+                                groupValue: selectedQslId,
+                                onChanged: (value) => setDialogState(() => selectedQslId = value),
+                                title: Text(card.qslId, style: const TextStyle(fontWeight: FontWeight.w600)),
+                                subtitle: Text('$callsigns  ·  ${card.status}  ·  ${card.logCount} 条日志', maxLines: 2, overflow: TextOverflow.ellipsis),
+                              );
+                            },
+                          ),
+                  ),
                 ],
-              ],
+              ),
             ),
             actions: [
-              TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('取消')),
-              FilledButton(onPressed: () => Navigator.pop(dialogContext, selectedQslId), child: const Text('合并')),
+              TextButton(onPressed: searching ? null : () => Navigator.pop(dialogContext), child: const Text('取消')),
+              FilledButton(
+                onPressed: selectedQslId == null || searching ? null : () => Navigator.pop(dialogContext, selectedQslId),
+                child: const Text('合并'),
+              ),
             ],
           ),
         ),
       );
+      dialogOpen = false;
       if (target == null) return;
       final response = await widget.controller.api.mergeLogsIntoCard(
         qslId: target,
-        logIds: unassigned.map((log) => log.id).toList(growable: false),
+        logIds: selected.map((log) => log.id).toList(growable: false),
         direction: direction,
       );
       if (!mounted) return;
@@ -456,6 +521,7 @@ class _LogsScreenState extends State<LogsScreen> {
     } catch (error) {
       if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('合并失败：$error')));
     } finally {
+      queryController.dispose();
       if (mounted) setState(() => generating = false);
     }
   }
