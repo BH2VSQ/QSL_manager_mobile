@@ -113,7 +113,7 @@ class _ScannerScreenState extends State<ScannerScreen> with WidgetsBindingObserv
 
     // Ignore a rapid re-detection of the label that was just scanned.
     final lastAt = _lastScannedAt;
-    if (code == _lastScannedCode && lastAt != null && DateTime.now().difference(lastAt) < const Duration(seconds: 3)) {
+    if (code == _lastScannedCode && lastAt != null && DateTime.now().toUtc().difference(lastAt) < const Duration(seconds: 3)) {
       return;
     }
 
@@ -141,14 +141,14 @@ class _ScannerScreenState extends State<ScannerScreen> with WidgetsBindingObserv
     setState(() {
       busy = false;
       _lastScannedCode = code;
-      _lastScannedAt = DateTime.now();
+      _lastScannedAt = DateTime.now().toUtc();
       if (success) {
         if (outbound) {
           _outCount++;
         } else {
           _inCount++;
         }
-        _entries.insert(0, _ScanEntry(time: DateTime.now(), qslId: code, outbound: outbound, message: message));
+        _entries.insert(0, _ScanEntry(time: DateTime.now().toUtc(), qslId: code, outbound: outbound, message: message));
       }
     });
 
@@ -346,7 +346,7 @@ class _ScanLogRow extends StatelessWidget {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(_time(entry.time), style: const TextStyle(fontSize: 9, color: AppPalette.textDim)),
+          Text('UTC ${_time(entry.time)}', style: const TextStyle(fontSize: 9, color: AppPalette.textDim)),
           const SizedBox(width: 10),
           Expanded(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [

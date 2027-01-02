@@ -427,7 +427,7 @@ class _LogsScreenState extends State<LogsScreen> {
 
   int _defaultAllocationYear(List<QsoLog> logs) {
     final years = logs.map(_qsoYear).whereType<int>().toSet();
-    return years.length == 1 ? years.first : DateTime.now().year;
+    return years.length == 1 ? years.first : DateTime.now().toUtc().year;
   }
 
   Future<void> _generateNewCards(List<QsoLog> fresh, String direction, {required bool backfill}) async {
@@ -436,8 +436,11 @@ class _LogsScreenState extends State<LogsScreen> {
     int allocationYear = _defaultAllocationYear(fresh);
     String initialStatus = backfill ? 'pending' : (direction == 'TC' ? 'out_stock' : 'in_stock');
     DateTime processedAt = DateTime.now().toUtc();
-    if (!backfill) allocationYear = DateTime.now().year;
-    String formatDateTime(DateTime value) => '${value.year.toString().padLeft(4, '0')}-${value.month.toString().padLeft(2, '0')}-${value.day.toString().padLeft(2, '0')} ${value.hour.toString().padLeft(2, '0')}:${value.minute.toString().padLeft(2, '0')}:00';
+    if (!backfill) allocationYear = DateTime.now().toUtc().year;
+    String formatDateTime(DateTime value) {
+      final utc = value.toUtc();
+      return '${utc.year.toString().padLeft(4, '0')}-${utc.month.toString().padLeft(2, '0')}-${utc.day.toString().padLeft(2, '0')} ${utc.hour.toString().padLeft(2, '0')}:${utc.minute.toString().padLeft(2, '0')}:00';
+    }
 
     final result = await showDialog<Map<String, Object>>(
       context: context,
@@ -471,10 +474,10 @@ class _LogsScreenState extends State<LogsScreen> {
                     initialValue: allocationYear,
                     decoration: const InputDecoration(labelText: '编号年份'),
                     items: [
-                      for (var year = DateTime.now().year; year >= 2000; year--)
+                      for (var year = DateTime.now().toUtc().year; year >= 2000; year--)
                         DropdownMenuItem(value: year, child: Text('$year 年')),
                     ],
-                    onChanged: (value) => setDialogState(() { allocationYear = value ?? DateTime.now().year; processedAt = DateTime(allocationYear, 12, 31, 8); }),
+                    onChanged: (value) => setDialogState(() { allocationYear = value ?? DateTime.now().toUtc().year; processedAt = DateTime.utc(allocationYear, 12, 31, 8); }),
                   ),
                   if (backfill) const SizedBox(height: 6),
                   if (backfill) const Text('将使用所选年份的独立序号继续分配，卡号仍保留两位年份前缀。', style: TextStyle(fontSize: 9, color: AppPalette.textDim)),
@@ -502,7 +505,7 @@ class _LogsScreenState extends State<LogsScreen> {
                   if (!backfill && initialStatus == 'pending') Text('将创建待${direction == 'TC' ? '出库' : '入库'}卡片，可稍后扫码处理。', style: const TextStyle(fontSize: 9, color: AppPalette.textDim)),
                   if (backfill && initialStatus != 'pending') ...[
                     const SizedBox(height: 8),
-                    const Text('出/入库时间（默认所选年份 12 月 31 日 08:00:00）', style: TextStyle(fontSize: 9, color: AppPalette.textDim)),
+                    const Text('出/入库时间（UTC，24 小时制；默认所选年份 12 月 31 日 08:00:00）', style: TextStyle(fontSize: 9, color: AppPalette.textDim)),
                     OutlinedButton.icon(
                       icon: const Icon(Icons.calendar_month, size: 16),
                       label: Text(formatDateTime(processedAt)),
@@ -516,10 +519,10 @@ class _LogsScreenState extends State<LogsScreen> {
                         if (pickedDate == null || !dialogContext.mounted) return;
                         final pickedTime = await showTimePicker(context: dialogContext, initialTime: TimeOfDay.fromDateTime(processedAt));
                         if (pickedTime == null) return;
-                        setDialogState(() => processedAt = DateTime(pickedDate.year, pickedDate.month, pickedDate.day, pickedTime.hour, pickedTime.minute));
+                        setDialogState(() => processedAt = DateTime.utc(pickedDate.year, pickedDate.month, pickedDate.day, pickedTime.hour, pickedTime.minute));
                       },
                     ),
-                    const Text('卡片创建时间固定为所选编号年份 12 月 31 日 08:00:00。', style: TextStyle(fontSize: 9, color: AppPalette.textDim)),
+                    const Text('卡片创建时间自动记录实际创建时的当前 UTC 时间；此处仅设置出/入库时间。', style: TextStyle(fontSize: 9, color: AppPalette.textDim)),
                   ],
                   if (fresh.length > 1) ...[
                     const SizedBox(height: 10),
@@ -556,7 +559,7 @@ class _LogsScreenState extends State<LogsScreen> {
     );
     if (result == null) return;
     final selectedMode = result['mode']?.toString() ?? 'multi';
-    final selectedYear = backfill ? (int.tryParse(result['year']?.toString() ?? '') ?? DateTime.now().year) : DateTime.now().year;
+    final selectedYear = backfill ? (int.tryParse(result['year']?.toString() ?? '') ?? DateTime.now().toUtc().year) : DateTime.now().toUtc().year;
     final selectedStatus = result['initialStatus']?.toString() ?? 'pending';
     final selectedProcessedAt = result['processedAt']?.toString();
 

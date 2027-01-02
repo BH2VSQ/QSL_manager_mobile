@@ -34,14 +34,25 @@ class _NotebookScreenState extends State<NotebookScreen> {
     });
   }
 
-  DateTime _dateValue(dynamic value) => DateTime.tryParse(value?.toString() ?? '') ?? DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+  DateTime? _parseUtcDate(dynamic value) {
+    final raw = value?.toString().trim() ?? '';
+    if (raw.isEmpty) return null;
+    final match = RegExp(r'^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$').firstMatch(raw);
+    if (match != null) {
+      final parts = List<int>.generate(6, (index) => int.parse(match.group(index + 1)!));
+      return DateTime.utc(parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]);
+    }
+    return DateTime.tryParse(raw)?.toUtc();
+  }
+
+  DateTime _dateValue(dynamic value) => _parseUtcDate(value) ?? DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
 
   String _formatDate(dynamic value) {
-    final parsed = DateTime.tryParse(value?.toString() ?? '');
+    final parsed = _parseUtcDate(value);
     if (parsed == null) return '—';
-    final local = parsed.toLocal();
+    final utc = parsed.toUtc();
     String two(int number) => number.toString().padLeft(2, '0');
-    return '${local.year}-${two(local.month)}-${two(local.day)} ${two(local.hour)}:${two(local.minute)}';
+    return '${utc.year}-${two(utc.month)}-${two(utc.day)} ${two(utc.hour)}:${two(utc.minute)}';
   }
 
   Future<Map<String, String>?> _editDialog({Map<String, dynamic>? entry}) async {
@@ -213,9 +224,9 @@ class _NotebookScreenState extends State<NotebookScreen> {
                               const SizedBox(height: 5),
                               Text((entry['content'] ?? '').toString(), maxLines: 4, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 10, height: 1.45)),
                               const SizedBox(height: 8),
-                              Text('创建：${_formatDate(entry['created_at'])}', style: const TextStyle(fontSize: 8, color: AppPalette.textDim)),
+                              Text('创建 UTC：${_formatDate(entry['created_at'])}', style: const TextStyle(fontSize: 8, color: AppPalette.textDim)),
                               const SizedBox(height: 2),
-                              Text('修改：${_formatDate(entry['updated_at'])}', style: const TextStyle(fontSize: 8, color: AppPalette.textDim)),
+                              Text('修改 UTC：${_formatDate(entry['updated_at'])}', style: const TextStyle(fontSize: 8, color: AppPalette.textDim)),
                             ],
                           ),
                         ),

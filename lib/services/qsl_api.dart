@@ -807,7 +807,7 @@ class QslApi {
     // two cards. Offline numbering is therefore used only when offline mode was
     // already active before the user initiated the operation.
     final offlineAtStart = offlineMode;
-    final allocationYear = year ?? DateTime.now().year;
+    final allocationYear = year ?? DateTime.now().toUtc().year;
     if (allocationYear < 2000 || allocationYear > 2099) {
       throw const QslApiException('QSL 编号年份必须在 2000 至 2099 之间');
     }
@@ -847,7 +847,7 @@ class QslApi {
   }) async {
     if (!['RC', 'TC'].contains(direction)) throw const QslApiException('编号方向无效');
     final offlineAtStart = offlineMode;
-    final allocationYear = year ?? DateTime.now().year;
+    final allocationYear = year ?? DateTime.now().toUtc().year;
     if (allocationYear < 2000 || allocationYear > 2099) throw const QslApiException('QSL 编号年份必须在 2000 至 2099 之间');
     final completedStatus = direction == 'TC' ? 'out_stock' : 'in_stock';
     if (initialStatus != 'pending' && initialStatus != completedStatus) {
@@ -1044,7 +1044,6 @@ class QslApi {
     if (initialStatus != 'pending' && initialStatus != completedStatus) throw const QslApiException('补录状态与卡片方向不匹配');
     final backfillAt = initialStatus == 'pending' ? null : (processedAt ?? '$year-12-31 08:00:00');
     final backfillDate = backfillAt?.substring(0, 10).replaceAll('-', '');
-    final backfillCreatedAt = '$year-12-31 08:00:00';
     final generated = <Map<String, dynamic>>[];
     for (final group in groups) {
       serial++;
@@ -1055,7 +1054,7 @@ class QslApi {
         'direction': direction,
         'status': initialStatus,
         'processed_at': backfillAt,
-        'created_at': initialStatus == 'pending' ? now : backfillCreatedAt,
+        'created_at': now,
         'updated_at': now,
         'log_ids': group.map((log) => log['id']).toList(),
       };
@@ -1242,7 +1241,7 @@ class QslApi {
           ...log,
           statusField: 'Y',
           if (sourceCard == null && (targetCard['status']?.toString() ?? 'pending') != 'pending')
-            dateField: latestTargetDate.isNotEmpty ? latestTargetDate : (log[dateField]?.toString().isNotEmpty == true ? log[dateField] : DateTime.now().toIso8601String().substring(0, 10).replaceAll('-', '')),
+            dateField: latestTargetDate.isNotEmpty ? latestTargetDate : (log[dateField]?.toString().isNotEmpty == true ? log[dateField] : DateTime.now().toUtc().toIso8601String().substring(0, 10).replaceAll('-', '')),
           'updated_at': now,
         };
         movePlan.add({
@@ -1357,7 +1356,7 @@ class QslApi {
       if (logIds.isEmpty) throw QslApiException('卡片 $normalizedQslId 没有关联 QSO 缓存，暂时无法离线出入库');
       final direction = card['direction']?.toString() ?? '';
       if (direction != 'TC' && direction != 'RC') throw const QslApiException('卡片方向无效，无法执行出入库');
-      final date = DateTime.now().toIso8601String().substring(0, 10).replaceAll('-', '');
+      final date = DateTime.now().toUtc().toIso8601String().substring(0, 10).replaceAll('-', '');
       final dateField = direction == 'TC' ? 'qsl_sent_date' : 'qsl_rcvd_date';
       if (logIds.isNotEmpty) {
         final first = await localDb.getRecord('logs', logIds.first.toString());

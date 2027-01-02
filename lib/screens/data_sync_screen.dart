@@ -51,7 +51,7 @@ class _DataSyncScreenState extends State<DataSyncScreen> {
         bytes = await widget.controller.exportPack();
       }
 
-      final timestamp = DateTime.now().toIso8601String().replaceAll(':', '-').replaceAll('.', '-');
+      final timestamp = DateTime.now().toUtc().toIso8601String().replaceAll(':', '-').replaceAll('.', '-');
       final savedUri = await FilePicker.saveFile(
         dialogTitle: '导出 QSL Manager 完整数据库备份',
         fileName: 'qsl-manager-$timestamp.pack',
