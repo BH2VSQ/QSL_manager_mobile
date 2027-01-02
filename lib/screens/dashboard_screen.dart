@@ -201,7 +201,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  '${direction == 'RC' ? '收到' : '寄出'}${callsignText}的卡片，共${logCount}条日志',
+                                  '${direction == 'RC' ? '收到' : '寄出'}$callsignText的卡片，共$logCount条日志',
                                   style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700),
                                 ),
                                 const SizedBox(height: 3),
