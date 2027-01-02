@@ -283,11 +283,23 @@ class _LogsScreenState extends State<LogsScreen> {
     return log.qslCards.any((c) => c.qslId.isNotEmpty && (c.direction.isEmpty || c.direction == direction));
   }
 
+  int? _qsoYear(QsoLog log) {
+    final match = RegExp(r'^(\d{4})').firstMatch(log.qsoDate.trim());
+    final year = match == null ? null : int.tryParse(match.group(1)!);
+    return year != null && year >= 2000 && year <= 2099 ? year : null;
+  }
+
+  int _defaultAllocationYear(List<QsoLog> logs) {
+    final years = logs.map(_qsoYear).whereType<int>().toSet();
+    return years.length == 1 ? years.first : DateTime.now().year;
+  }
+
   Future<void> _generateNewCards(List<QsoLog> fresh, String direction) async {
     final sameCallsign = fresh.every((e) => e.stationCallsign.trim().toUpperCase() == fresh.first.stationCallsign.trim().toUpperCase());
     String mode = fresh.length > 1 ? (sameCallsign ? 'single' : 'multi') : 'multi';
+    int allocationYear = _defaultAllocationYear(fresh);
 
-    final result = await showDialog<String>(
+    final result = await showDialog<Map<String, Object>>(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
         builder: (dialogContext, setDialogState) {
@@ -314,6 +326,18 @@ class _LogsScreenState extends State<LogsScreen> {
                       Text(direction == 'TC' ? '发卡（TC）' : '收卡（RC）', style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w700)),
                     ]),
                   ),
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<int>(
+                    initialValue: allocationYear,
+                    decoration: const InputDecoration(labelText: '编号年份'),
+                    items: [
+                      for (var year = DateTime.now().year; year >= 2000; year--)
+                        DropdownMenuItem(value: year, child: Text('$year 年')),
+                    ],
+                    onChanged: (value) => setDialogState(() => allocationYear = value ?? DateTime.now().year),
+                  ),
+                  const SizedBox(height: 6),
+                  const Text('将使用所选年份的独立序号继续分配，卡号仍保留两位年份前缀。', style: TextStyle(fontSize: 9, color: AppPalette.textDim)),
                   if (fresh.length > 1) ...[
                     const SizedBox(height: 10),
                     DropdownButtonFormField<String>(
@@ -339,7 +363,7 @@ class _LogsScreenState extends State<LogsScreen> {
               FilledButton(
                 onPressed: fresh.length > 1 && mode == 'single' && !sameCallsign
                     ? null
-                    : () => Navigator.pop(dialogContext, mode),
+                    : () => Navigator.pop(dialogContext, {'mode': mode, 'year': allocationYear}),
                 child: const Text('颁发编号'),
               ),
             ],
@@ -348,13 +372,16 @@ class _LogsScreenState extends State<LogsScreen> {
       ),
     );
     if (result == null) return;
+    final selectedMode = result['mode']?.toString() ?? 'multi';
+    final selectedYear = int.tryParse(result['year']?.toString() ?? '') ?? DateTime.now().year;
 
     setState(() => generating = true);
     try {
       final response = await widget.controller.api.generateCards(
         logIds: fresh.map((e) => e.id).toList(growable: false),
         direction: direction,
-        mode: result,
+        mode: selectedMode,
+        year: selectedYear,
         allowOfflineNumbering: widget.controller.offlineQslNumberingEnabled,
       );
       final data = response['data'];
@@ -399,8 +426,15 @@ class _LogsScreenState extends State<LogsScreen> {
     setState(() => generating = true);
     final queryController = TextEditingController();
     try {
-      var candidates = await widget.controller.api.searchCards(direction: direction);
-      String? selectedQslId = candidates.isEmpty ? null : candidates.first.qslId;
+      final detectedCandidates = await widget.controller.api.mergeCandidatesForLogs(
+        logIds: selected.map((log) => log.id).toList(growable: false),
+        direction: direction,
+      );
+      final detectedById = <String, QslCard>{
+        for (final card in detectedCandidates) card.qslId: card,
+      };
+      var searchedCandidates = <QslCard>[];
+      String? selectedQslId = detectedCandidates.length == 1 ? detectedCandidates.single.qslId : null;
       bool searching = false;
       bool dialogOpen = true;
       String? searchError;
@@ -418,11 +452,16 @@ class _LogsScreenState extends State<LogsScreen> {
           );
           if (!dialogOpen) return;
           setDialogState(() {
-            candidates = results;
-            if (selectedQslId != null && !results.any((card) => card.qslId == selectedQslId)) {
+            searchedCandidates = results;
+            final detectedIds = detectedById.keys.toSet();
+            final availableIds = <String>{
+              ...detectedIds,
+              ...results.map((card) => card.qslId),
+            };
+            if (selectedQslId != null && !availableIds.contains(selectedQslId)) {
               selectedQslId = null;
             }
-            if (selectedQslId == null && results.isNotEmpty) selectedQslId = results.first.qslId;
+            if (selectedQslId == null && results.length == 1) selectedQslId = results.single.qslId;
           });
         } catch (error) {
           if (dialogOpen) setDialogState(() => searchError = error.toString());
@@ -434,77 +473,98 @@ class _LogsScreenState extends State<LogsScreen> {
       final target = await showDialog<String>(
         context: context,
         builder: (dialogContext) => StatefulBuilder(
-          builder: (dialogContext, setDialogState) => AlertDialog(
-            title: const Text('合并到已有编号'),
-            content: SizedBox(
-              width: 520,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('将 ${selected.length} 条所选日志合并至目标编号。可包含未分配日志和其他同方向编号中的日志。'),
-                  const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: queryController,
-                          decoration: const InputDecoration(
-                            labelText: '搜索呼号或 QSL 编号',
-                            hintText: '支持 * 通配符',
-                            isDense: true,
+          builder: (dialogContext, setDialogState) {
+            final detectedIds = detectedById.keys.toSet();
+            final displayedCandidates = <QslCard>[
+              ...detectedCandidates,
+              ...searchedCandidates.where((card) => !detectedIds.contains(card.qslId)),
+            ];
+            return AlertDialog(
+              title: const Text('合并到已有编号'),
+              content: SizedBox(
+                width: 520,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('将 ${selected.length} 条所选日志合并至目标编号。可包含未分配日志和其他同方向编号中的日志。'),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: queryController,
+                            decoration: const InputDecoration(
+                              labelText: '搜索呼号或 QSL 编号',
+                              hintText: '支持 * 通配符',
+                              isDense: true,
+                            ),
+                            onSubmitted: (_) => searchCandidates(setDialogState),
                           ),
-                          onSubmitted: (_) => searchCandidates(setDialogState),
                         ),
-                      ),
-                      const SizedBox(width: 8),
-                      IconButton(
-                        tooltip: '搜索',
-                        onPressed: searching ? null : () => searchCandidates(setDialogState),
-                        icon: searching
-                            ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
-                            : const Icon(Icons.search),
-                      ),
+                        const SizedBox(width: 8),
+                        IconButton(
+                          tooltip: '搜索',
+                          onPressed: searching ? null : () => searchCandidates(setDialogState),
+                          icon: searching
+                              ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                              : const Icon(Icons.search),
+                        ),
+                      ],
+                    ),
+                    if (searchError != null) ...[
+                      const SizedBox(height: 6),
+                      Text(searchError!, style: const TextStyle(color: Colors.red, fontSize: 11)),
                     ],
-                  ),
-                  if (searchError != null) ...[
-                    const SizedBox(height: 6),
-                    Text(searchError!, style: const TextStyle(color: Colors.red, fontSize: 11)),
+                    const SizedBox(height: 8),
+                    Text(
+                      detectedCandidates.isEmpty
+                          ? '所选日志中没有识别到已有编号，可搜索其他目标编号。'
+                          : '自动识别到 ${detectedCandidates.length} 个所选日志已有编号，可直接选择。',
+                      style: const TextStyle(fontSize: 11, color: AppPalette.textDim),
+                    ),
+                    const SizedBox(height: 4),
+                    Text('选择目标${direction == 'TC' ? '发卡' : '收卡'}编号', style: const TextStyle(fontSize: 11, color: AppPalette.textDim)),
+                    const SizedBox(height: 4),
+                    SizedBox(
+                      height: 260,
+                      child: displayedCandidates.isEmpty
+                          ? Center(child: Text(searching ? '正在搜索…' : '没有可选编号，请搜索呼号或编号'))
+                          : ListView.builder(
+                              itemCount: displayedCandidates.length,
+                              itemBuilder: (context, index) {
+                                final card = displayedCandidates[index];
+                                final isDetected = detectedIds.contains(card.qslId);
+                                final sourceLabel = isDetected ? '已关联所选日志' : '搜索结果';
+                                final details = <String>[
+                                  sourceLabel,
+                                  if (card.callsigns.isNotEmpty) card.callsigns.join(' / '),
+                                  if (card.status.isNotEmpty) card.status,
+                                  if (card.logCount > 0) '${card.logCount} 条日志',
+                                ].join('  ·  ');
+                                return RadioListTile<String>(
+                                  dense: true,
+                                  value: card.qslId,
+                                  groupValue: selectedQslId,
+                                  onChanged: (value) => setDialogState(() => selectedQslId = value),
+                                  title: Text(card.qslId, style: const TextStyle(fontWeight: FontWeight.w600)),
+                                  subtitle: Text(details, maxLines: 2, overflow: TextOverflow.ellipsis),
+                                );
+                              },
+                            ),
+                    ),
                   ],
-                  const SizedBox(height: 8),
-                  Text('选择目标${direction == 'TC' ? '发卡' : '收卡'}编号', style: const TextStyle(fontSize: 11, color: AppPalette.textDim)),
-                  const SizedBox(height: 4),
-                  SizedBox(
-                    height: 260,
-                    child: candidates.isEmpty
-                        ? Center(child: Text(searching ? '正在搜索…' : '没有匹配的已有编号'))
-                        : ListView.builder(
-                            itemCount: candidates.length,
-                            itemBuilder: (context, index) {
-                              final card = candidates[index];
-                              final callsigns = card.callsigns.isEmpty ? '呼号信息未缓存' : card.callsigns.join(' / ');
-                              return RadioListTile<String>(
-                                dense: true,
-                                value: card.qslId,
-                                groupValue: selectedQslId,
-                                onChanged: (value) => setDialogState(() => selectedQslId = value),
-                                title: Text(card.qslId, style: const TextStyle(fontWeight: FontWeight.w600)),
-                                subtitle: Text('$callsigns  ·  ${card.status}  ·  ${card.logCount} 条日志', maxLines: 2, overflow: TextOverflow.ellipsis),
-                              );
-                            },
-                          ),
-                  ),
-                ],
+                ),
               ),
-            ),
-            actions: [
-              TextButton(onPressed: searching ? null : () => Navigator.pop(dialogContext), child: const Text('取消')),
-              FilledButton(
-                onPressed: selectedQslId == null || searching ? null : () => Navigator.pop(dialogContext, selectedQslId),
-                child: const Text('合并'),
-              ),
-            ],
-          ),
+              actions: [
+                TextButton(onPressed: searching ? null : () => Navigator.pop(dialogContext), child: const Text('取消')),
+                FilledButton(
+                  onPressed: selectedQslId == null || searching ? null : () => Navigator.pop(dialogContext, selectedQslId),
+                  child: const Text('合并'),
+                ),
+              ],
+            );
+          },
         ),
       );
       dialogOpen = false;

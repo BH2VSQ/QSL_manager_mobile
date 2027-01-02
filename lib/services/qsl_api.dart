@@ -746,6 +746,7 @@ class QslApi {
     required List<int> logIds,
     required String direction,
     required String mode,
+    int? year,
     bool allowOfflineNumbering = false,
   }) async {
     if (!['RC', 'TC'].contains(direction)) throw const QslApiException('编号方向无效');
@@ -754,11 +755,16 @@ class QslApi {
     // two cards. Offline numbering is therefore used only when offline mode was
     // already active before the user initiated the operation.
     final offlineAtStart = offlineMode;
+    final allocationYear = year ?? DateTime.now().year;
+    if (allocationYear < 2000 || allocationYear > 2099) {
+      throw const QslApiException('QSL 编号年份必须在 2000 至 2099 之间');
+    }
     try {
       final response = _map(await _request('POST', '/qsl/generate', body: {
         'log_ids': logIds,
         'direction': direction,
         'mode': mode,
+        'year': allocationYear,
         'enqueue_print': false,
       }));
       await syncNow();
@@ -771,7 +777,7 @@ class QslApi {
       if (!offlineAtStart) {
         throw QslApiException('服务器连接在编号分配过程中中断。为避免重复颁发编号，请确认服务器状态后重试。原始错误：$error');
       }
-      return _generateCardsOffline(logIds: logIds, direction: direction, mode: mode);
+      return _generateCardsOffline(logIds: logIds, direction: direction, mode: mode, year: allocationYear);
     }
   }
 
@@ -779,6 +785,7 @@ class QslApi {
     required List<int> logIds,
     required String direction,
     required String mode,
+    required int year,
   }) async {
     if (logIds.isEmpty) throw const QslApiException('请选择要分配编号的日志');
     final logs = <Map<String, dynamic>>[];
@@ -797,11 +804,12 @@ class QslApi {
       logs.add(log);
     }
 
-    final year = (DateTime.now().year % 100).toString().padLeft(2, '0');
-    final counterKey = '$year:$direction';
+    if (year < 2000 || year > 2099) throw const QslApiException('QSL 编号年份必须在 2000 至 2099 之间');
+    final yearCode = (year % 100).toString().padLeft(2, '0');
+    final counterKey = '$yearCode:$direction';
     final counter = await localDb.getRecord('qsl_serial_counter', counterKey);
     var serial = int.tryParse((counter?['last_serial'] ?? '0').toString()) ?? 0;
-    final pattern = RegExp('^$year(\\d{6})$direction[0-9A-F]{16}\$', caseSensitive: false);
+    final pattern = RegExp('^$yearCode(\\d{6})$direction[0-9A-F]{16}\$', caseSensitive: false);
     for (final card in cards) {
       final id = card['qsl_id']?.toString().toUpperCase() ?? '';
       final match = pattern.firstMatch(id);
@@ -822,7 +830,7 @@ class QslApi {
     for (final group in groups) {
       serial++;
       final randomHex = LocalDatabase.newId().replaceAll('-', '').toUpperCase().substring(0, 16);
-      final qslId = '$year${serial.toString().padLeft(6, '0')}$direction$randomHex';
+      final qslId = '$yearCode${serial.toString().padLeft(6, '0')}$direction$randomHex';
       final card = <String, dynamic>{
         'qsl_id': qslId,
         'direction': direction,
@@ -846,7 +854,7 @@ class QslApi {
       generated.add({'qsl_id': qslId, 'log_ids': assignedIds});
     }
     await localDb.putRecord('qsl_serial_counter', counterKey, {
-      'year': year, 'direction': direction, 'last_serial': serial,
+      'year': yearCode, 'direction': direction, 'last_serial': serial,
     });
     return {
       'success': true,
@@ -855,6 +863,81 @@ class QslApi {
       'offline_pending': true,
       'message': '已在本机离线分配编号，重新连接服务端后自动同步。打印任务需单独加入队列。',
     };
+  }
+
+  Future<List<QslCard>> mergeCandidatesForLogs({
+    required List<int> logIds,
+    required String direction,
+  }) async {
+    try {
+      final raw = _data(await _request('POST', '/qsl/merge-candidates', body: {
+        'log_ids': logIds,
+        'direction': direction,
+      }));
+      if (raw is! List) return const [];
+      final cards = raw.whereType<Map>().map((item) => Map<String, dynamic>.from(item)).toList();
+      for (final card in cards) {
+        final qslId = card['qsl_id']?.toString() ?? '';
+        if (qslId.isEmpty) continue;
+        await localDb.putRecord('qsl_cards', qslId, card);
+        final linkedLogIds = card['log_ids'];
+        if (linkedLogIds is List) {
+          for (final id in linkedLogIds) {
+            final link = {'qsl_id': qslId, 'log_id': id};
+            await localDb.putRecord('qsl_log_link', '$qslId:$id', link);
+          }
+        }
+      }
+      return cards.map(QslCard.fromJson).toList(growable: false);
+    } catch (error) {
+      if (!_canUseOffline(error)) rethrow;
+
+      final selectedIds = logIds.map((id) => id.toString()).toSet();
+      final links = await localDb.listRecords('qsl_log_link');
+      final cardRecords = await localDb.listRecords('qsl_cards');
+      final logs = await localDb.listRecords('logs');
+      final cardsById = <String, Map<String, dynamic>>{
+        for (final card in cardRecords) (card['qsl_id'] ?? '').toString(): card,
+      };
+      final logsById = <String, Map<String, dynamic>>{
+        for (final log in logs) (log['id'] ?? '').toString(): log,
+      };
+      final candidateIds = links
+          .where((link) => selectedIds.contains((link['log_id'] ?? '').toString()))
+          .map((link) => (link['qsl_id'] ?? '').toString())
+          .where((id) => id.isNotEmpty)
+          .toSet();
+
+      final candidates = <QslCard>[];
+      for (final qslId in candidateIds) {
+        final card = cardsById[qslId];
+        if (card == null || card['direction']?.toString().toUpperCase() != direction.toUpperCase()) continue;
+        final cardLinks = links.where((link) => (link['qsl_id'] ?? '').toString() == qslId).toList();
+        final linkedLogs = cardLinks
+            .map((link) => logsById[(link['log_id'] ?? '').toString()])
+            .whereType<Map<String, dynamic>>()
+            .toList();
+        final matchedIds = cardLinks
+            .where((link) => selectedIds.contains((link['log_id'] ?? '').toString()))
+            .map((link) => (link['log_id'] ?? '').toString())
+            .toList();
+        final callsigns = linkedLogs
+            .map((log) => log['station_callsign']?.toString().trim().toUpperCase() ?? '')
+            .where((callsign) => callsign.isNotEmpty)
+            .toSet()
+            .toList()
+          ..sort();
+        candidates.add(QslCard.fromJson({
+          ...card,
+          'log_ids': cardLinks.map((link) => link['log_id']).toList(),
+          'callsigns': callsigns,
+          'matched_log_ids': matchedIds,
+          'matched_log_count': matchedIds.length,
+        }));
+      }
+      candidates.sort((a, b) => a.qslId.compareTo(b.qslId));
+      return candidates;
+    }
   }
 
   Future<Map<String, dynamic>> mergeLogsIntoCard({
